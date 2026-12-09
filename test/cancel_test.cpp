@@ -94,6 +94,25 @@ void test_timer_cancellation(vexio::Loop &loop) {
     check(cancelled(result), "timer did not return cancellation");
 }
 
+vexio::Task<> consecutive_timers(bool &first_finished,
+                                  vexio::Expected<> &second) {
+    first_finished = (co_await vexio::sleep_for(0ns)).has_value();
+    second = co_await vexio::sleep_for(1h);
+}
+
+void test_cancel_second_wait(vexio::Loop &loop) {
+    bool first_finished = false;
+    vexio::Expected<> second;
+    const auto task =
+        vexio::spawn(loop, consecutive_timers(first_finished, second));
+    loop.run_once(); // Register the first timer.
+    loop.run_once(); // Complete the first wait and register the second.
+    check(first_finished, "first wait did not complete");
+    check(loop.cancel(task), "could not cancel the second wait");
+    loop.run();
+    check(cancelled(second), "cancellation did not target the current wait");
+}
+
 vexio::Task<> request_stop_later(std::stop_source &source) {
     auto elapsed = co_await vexio::sleep_for(1ms);
     check(elapsed.has_value(), "stop timer did not finish");
@@ -177,6 +196,7 @@ int main() {
     auto &loop = vexio::Loop::current();
     test_queued_and_nested_cancellation(loop);
     test_timer_cancellation(loop);
+    test_cancel_second_wait(loop);
     test_stop_source_cancellation(loop);
     test_cancel_in_ready_batch(loop);
     test_cancel_after_io_ready(loop);

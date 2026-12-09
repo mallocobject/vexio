@@ -4,10 +4,11 @@
 #include "vexio/async/task_context.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
-#include <atomic>
+#include <cassert>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace vexio {
 template <typename T>
@@ -59,12 +61,16 @@ class Loop : noncopyable {
     enum class TaskState { Ready, Running, Waiting };
 
     struct ForwardStop {
+        Loop &loop;
+        TaskId id;
         std::stop_source source;
-        std::atomic_bool &pending;
 
         void operator()() noexcept {
-            source.request_stop();
-            pending.store(true, std::memory_order_release);
+            // Stop callbacks execute on the thread requesting the stop.
+            if (&Loop::current() != &loop) {
+                std::terminate();
+            }
+            loop.request_stop(id, source);
         }
     };
 
@@ -80,6 +86,7 @@ class Loop : noncopyable {
         std::optional<std::stop_callback<ForwardStop>> upstream_stop;
         TaskState state{TaskState::Ready};
         TaskId next_ready{0};
+        WaitId active_wait{};
         bool started{false};
     };
 
@@ -105,11 +112,7 @@ class Loop : noncopyable {
             return false;
         }
 
-        const bool requested = task->second.stop_source.request_stop();
-        if (requested) {
-            cancellation_pending_.store(true, std::memory_order_release);
-        }
-        return requested;
+        return request_stop(id, task->second.stop_source);
     }
 
     bool wait_for_fd(const detail::TaskContext &context,
@@ -120,6 +123,7 @@ class Loop : noncopyable {
             return false;
         }
 
+        auto &task = tasks_.at(context.id);
         const WaitId id = allocate_wait_id();
         registration.wait_id_ = id;
         auto wait =
@@ -136,6 +140,7 @@ class Loop : noncopyable {
             return false;
         }
 
+        task.active_wait = id;
         return true;
     }
 
@@ -147,6 +152,7 @@ class Loop : noncopyable {
             return false;
         }
 
+        auto &task = tasks_.at(context.id);
         const WaitId id = allocate_wait_id();
         const auto now = Clock::now();
         const auto delay =
@@ -159,6 +165,7 @@ class Loop : noncopyable {
             throw;
         }
 
+        task.active_wait = id;
         return true;
     }
 
@@ -238,14 +245,22 @@ class Loop : noncopyable {
             throw std::overflow_error("task IDs exhausted");
         }
 
+        // Each live task can enqueue at most one cancellation. Entries for
+        // retired tasks can remain in the queue until the next poll.
+        const auto needed = pending_cancellations_.size() + tasks_.size() + 1;
+        const auto capacity = pending_cancellations_.capacity();
+        if (needed > capacity) {
+            pending_cancellations_.reserve(
+                std::max(needed, capacity + capacity / 2));
+        }
+
         const auto id = next_task_id_++;
         auto entry = tasks_.try_emplace(id, std::move(frame), completion).first;
         auto &task = entry->second;
         context = {this, id, task.stop_source.get_token()};
         if (token.stop_possible()) {
             task.upstream_stop.emplace(
-                std::move(token),
-                ForwardStop{task.stop_source, cancellation_pending_});
+                std::move(token), ForwardStop{*this, id, task.stop_source});
         }
         enqueue(id, task);
         return id;
@@ -258,18 +273,25 @@ class Loop : noncopyable {
         return static_cast<WaitId>(next_wait_id_++);
     }
 
-    void cancel_pending_waits() {
-        if (!cancellation_pending_.exchange(false, std::memory_order_acquire)) {
-            return;
+    bool request_stop(TaskId id, std::stop_source &source) noexcept {
+        if (!source.request_stop()) {
+            return false;
         }
+        assert(pending_cancellations_.size() <
+               pending_cancellations_.capacity());
+        pending_cancellations_.push_back(id);
+        return true;
+    }
 
-        for (auto wait = waits_.begin(); wait != waits_.end();) {
-            const auto current = wait++;
-            if (tasks_.at(current->second.task).stop_source.stop_requested()) {
-                complete_wait(current->first,
+    void cancel_pending_waits() {
+        for (TaskId id : pending_cancellations_) {
+            const auto task = tasks_.find(id);
+            if (task != tasks_.end() && task->second.active_wait != WaitId{}) {
+                complete_wait(task->second.active_wait,
                               Unexpected{make_error_code(Error::Cancelled)});
             }
         }
+        pending_cancellations_.clear();
     }
 
     void complete_wait(WaitId id, Expected<> result) {
@@ -286,8 +308,11 @@ class Loop : noncopyable {
             timers_.erase(std::get<Timers::iterator>(record.registration));
         }
 
+        auto &task = tasks_.at(record.task);
+        assert(task.state == TaskState::Waiting && task.active_wait == id);
+        task.active_wait = {};
         *record.result = std::move(result);
-        make_ready(record.task);
+        enqueue(record.task, task);
     }
 
     void enqueue(TaskId id, TaskRecord &task) {
@@ -353,8 +378,8 @@ class Loop : noncopyable {
     }
 
     Poller poller_{};
-    // The flag outlives the stop callbacks stored in tasks_.
-    std::atomic_bool cancellation_pending_{false};
+    // The queue outlives the stop callbacks stored in tasks_.
+    std::vector<TaskId> pending_cancellations_;
     Timers timers_;
     std::unordered_map<TaskId, TaskRecord> tasks_;
     std::unordered_map<WaitId, WaitRecord> waits_;
