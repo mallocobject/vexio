@@ -16,6 +16,8 @@
 #include <utility>
 #include <variant>
 
+#define co_awaits co_await co_await
+
 namespace vexio {
 template <typename T>
 class Task;
@@ -55,6 +57,18 @@ template <typename T = void>
 struct TaskPromise final : public TaskPromiseBase {
     auto get_return_object() noexcept -> Task<T>;
 
+    template <typename Awaitable>
+    decltype(auto) await_transform(Awaitable &&awaitable) noexcept {
+        if constexpr (is_expected_result<std::remove_cvref_t<Awaitable>>) {
+            static_assert(is_expected_result<T>,
+                          "co_await Expected requires Task<Expected<T>>");
+            return ExpectedAwaiter<Awaitable>{
+                std::forward<Awaitable>(awaitable)};
+        } else {
+            return std::forward<Awaitable>(awaitable);
+        }
+    }
+
     template <typename U>
         requires std::is_constructible_v<T, U>
     void return_value(U &&val) {
@@ -72,6 +86,28 @@ struct TaskPromise final : public TaskPromiseBase {
     }
 
     std::optional<T> val_{std::nullopt};
+
+  private:
+    template <typename Result>
+    struct ExpectedAwaiter {
+        Result &&result;
+
+        bool await_ready() const noexcept {
+            return result.has_value();
+        }
+
+        void await_suspend(
+            std::coroutine_handle<TaskPromise> caller) const noexcept {
+            auto &promise = caller.promise();
+            promise.val_.emplace(std::unexpect, result.error());
+            // Loop collects the error and destroys the suspended frame.
+            promise.loop->mark_short_circuited(promise.id);
+        }
+
+        decltype(auto) await_resume() const noexcept {
+            return *std::forward<Result>(result);
+        }
+    };
 };
 
 template <>

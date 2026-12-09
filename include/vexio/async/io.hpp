@@ -64,12 +64,7 @@ struct FdAwaiter {
 inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
     const auto token = co_await detail::CurrentStopToken{};
     for (;;) {
-        if (auto ready =
-                co_await detail::FdAwaiter<detail::FdRegistration::ReadEvent>{
-                    fd};
-            !ready) {
-            co_return Unexpected{ready.error()};
-        }
+        co_awaits detail::FdAwaiter<detail::FdRegistration::ReadEvent>{fd};
         if (token.stop_requested()) {
             co_return Unexpected{make_error_code(Error::Cancelled)};
         }
@@ -113,12 +108,7 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
             co_return Unexpected{from_errno(errno)};
         }
 
-        if (auto ready =
-                co_await detail::FdAwaiter<detail::FdRegistration::WriteEvent>{
-                    fd};
-            !ready) {
-            co_return Unexpected{ready.error()};
-        }
+        co_awaits detail::FdAwaiter<detail::FdRegistration::WriteEvent>{fd};
     }
 
     co_return written;

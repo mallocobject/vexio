@@ -26,6 +26,9 @@ template <typename T>
 class Task;
 
 namespace detail {
+template <typename T>
+struct TaskPromise;
+
 struct CoroutineFrameDeleter {
     void operator()(void *address) const noexcept {
         std::coroutine_handle<>::from_address(address).destroy();
@@ -50,6 +53,8 @@ class Loop : noncopyable {
   private:
     template <typename T>
     friend class Task;
+    template <typename T>
+    friend struct detail::TaskPromise;
 
     using WaitId = detail::WaitId;
     using Clock = std::chrono::steady_clock;
@@ -58,7 +63,7 @@ class Loop : noncopyable {
     using Milliseconds = std::chrono::milliseconds;
     using Timers = std::multimap<TimePoint, WaitId>;
 
-    enum class TaskState { Ready, Running, Waiting };
+    enum class TaskState { Ready, Running, Waiting, ShortCircuited };
 
     struct ForwardStop {
         Loop &loop;
@@ -336,6 +341,12 @@ class Loop : noncopyable {
         }
     }
 
+    void mark_short_circuited(TaskId id) noexcept {
+        auto &task = tasks_.at(id);
+        assert(task.state == TaskState::Running && task.active_wait == WaitId{});
+        task.state = TaskState::ShortCircuited;
+    }
+
     void run_task(TaskId id, TaskRecord &task) {
         if (!task.started && task.stop_source.stop_requested()) {
             // The promise has no result until the coroutine body has run.
@@ -349,7 +360,7 @@ class Loop : noncopyable {
             std::coroutine_handle<>::from_address(task.frame.get());
         handle.resume();
 
-        if (!handle.done()) {
+        if (!handle.done() && task.state != TaskState::ShortCircuited) {
             task.state = TaskState::Waiting;
             return;
         }
