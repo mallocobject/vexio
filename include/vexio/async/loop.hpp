@@ -36,7 +36,8 @@ struct TaskCompletion {
     void (*collect)(std::coroutine_handle<>, void *);
     void *result{nullptr};
     TaskContext::TaskId parent{0};
-    void (*cancel)(void *) noexcept{nullptr};
+    void (*cancel)(void *) noexcept {nullptr};
+    TaskContext::TaskId (*after_destroy)(void *) noexcept {nullptr};
 };
 } // namespace detail
 
@@ -278,7 +279,8 @@ class Loop : noncopyable {
         }
 
         auto &record = wait.mapped();
-        if (auto *fd = std::get_if<detail::FdRegistration>(&record.registration)) {
+        if (auto *fd =
+                std::get_if<detail::FdRegistration>(&record.registration)) {
             (void)poller_.remove(*fd);
         } else {
             timers_.erase(std::get<Timers::iterator>(record.registration));
@@ -299,6 +301,10 @@ class Loop : noncopyable {
     }
 
     void make_ready(TaskId id) {
+        if (id == 0) {
+            return;
+        }
+
         auto task = tasks_.find(id);
         if (task != tasks_.end() && task->second.state == TaskState::Waiting) {
             enqueue(id, task->second);
@@ -331,14 +337,19 @@ class Loop : noncopyable {
     void finish_task(TaskId id, std::coroutine_handle<> handle) {
         auto finished = tasks_.extract(id);
         auto &completed = finished.mapped();
+        const auto &completion = completed.completion;
         completed.upstream_stop.reset();
         if (handle) {
-            completed.completion.collect(handle, completed.completion.result);
-        } else if (completed.completion.cancel) {
-            completed.completion.cancel(completed.completion.result);
+            completion.collect(handle, completion.result);
+        } else if (completion.cancel) {
+            completion.cancel(completion.result);
         }
         completed.frame.reset();
-        make_ready(completed.completion.parent);
+
+        const auto parent = completion.after_destroy
+                                ? completion.after_destroy(completion.result)
+                                : completion.parent;
+        make_ready(parent);
     }
 
     Poller poller_{};

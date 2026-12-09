@@ -1,0 +1,180 @@
+#include "vexio/async/io.hpp"
+#include "vexio/async/sleep.hpp"
+#include "vexio/vexio.hpp"
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <stop_token>
+#include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <utility>
+#include <variant>
+
+using namespace std::chrono_literals;
+
+namespace {
+void check(bool condition, const char *message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+struct FrameGuard {
+    explicit FrameGuard(bool &destroyed) : destroyed_(&destroyed) {
+    }
+
+    FrameGuard(FrameGuard &&other) noexcept
+        : destroyed_(std::exchange(other.destroyed_, nullptr)) {
+    }
+
+    ~FrameGuard() {
+        if (destroyed_) {
+            *destroyed_ = true;
+        }
+    }
+
+  private:
+    bool *destroyed_;
+};
+
+vexio::Task<vexio::Expected<std::unique_ptr<int>>>
+immediate(int value, bool &started, FrameGuard) {
+    started = true;
+    co_return std::make_unique<int>(value);
+}
+
+vexio::Task<vexio::Expected<>> delay(std::chrono::milliseconds duration,
+                                     FrameGuard) {
+    co_return co_await vexio::sleep_for(duration);
+}
+
+vexio::Task<vexio::Expected<std::size_t>>
+read_loser(int fd, char &byte, bool &cancelled, FrameGuard) {
+    auto result = co_await vexio::read(fd, &byte, 1);
+    cancelled = !result && result.error() ==
+                               vexio::make_error_code(vexio::Error::Cancelled);
+    if (cancelled) {
+        throw std::runtime_error("loser exception");
+    }
+    co_return result;
+}
+
+vexio::Task<> test_immediate_winner() {
+    bool first_started = false;
+    bool second_started = false;
+    bool first_destroyed = false;
+    bool second_destroyed = false;
+    auto race = vexio::when_any(
+        immediate(7, first_started, FrameGuard{first_destroyed}),
+        immediate(9, second_started, FrameGuard{second_destroyed}));
+    check(!first_started && !second_started, "when_any did not start lazily");
+    auto result = co_await std::move(race);
+    check(result && result->index() == 0 && *std::get<0>(*result) == 7,
+          "first move-only result did not win");
+    check(first_started && !second_started, "ready loser ran after the win");
+    check(first_destroyed && second_destroyed,
+          "when_any returned before the child frames were destroyed");
+}
+
+vexio::Task<> test_timer_wins(int read_fd, int write_fd) {
+    char byte{};
+    bool cancelled = false;
+    bool read_destroyed = false;
+    bool timer_destroyed = false;
+    auto result = co_await vexio::when_any(
+        read_loser(read_fd, byte, cancelled, FrameGuard{read_destroyed}),
+        delay(1ms, FrameGuard{timer_destroyed}));
+    check(result && result->index() == 1, "timer did not win the race");
+    check(
+        cancelled && read_destroyed && timer_destroyed,
+        "when_any returned before the loser observed cancellation and exited");
+
+    check(::write(write_fd, "v", 1) == 1, "socket write failed");
+    auto read = co_await vexio::read(read_fd, &byte, 1);
+    check(read && *read == 1 && byte == 'v',
+          "caller could not reuse the fd after when_any returned");
+}
+
+vexio::Task<vexio::Expected<int>> return_error() {
+    co_return vexio::Unexpected{vexio::make_error_code(vexio::Error::Timeout)};
+}
+
+vexio::Task<vexio::Expected<int>> throw_error() {
+    throw std::runtime_error("winner exception");
+    co_return 0;
+}
+
+vexio::Task<> test_winner_failure() {
+    bool destroyed = false;
+    auto result = co_await vexio::when_any(return_error(),
+                                           delay(1h, FrameGuard{destroyed}));
+    check(!result &&
+              result.error() == vexio::make_error_code(vexio::Error::Timeout) &&
+              destroyed,
+          "winning error was not returned after cleanup");
+
+    destroyed = false;
+    try {
+        (void)co_await vexio::when_any(throw_error(),
+                                       delay(1h, FrameGuard{destroyed}));
+    } catch (const std::runtime_error &error) {
+        check(std::string_view(error.what()) == "winner exception" && destroyed,
+              "winning exception was not propagated after cleanup");
+        co_return;
+    }
+    throw std::runtime_error("winning exception did not propagate");
+}
+
+vexio::Task<> test_partial_submission() {
+    bool started = false;
+    bool destroyed = false;
+    try {
+        (void)co_await vexio::when_any(
+            immediate(7, started, FrameGuard{destroyed}),
+            vexio::Task<vexio::Expected<>>{});
+    } catch (const std::logic_error &) {
+        check(!started && destroyed,
+              "partial submission left an outstanding branch");
+        co_return;
+    }
+    throw std::runtime_error("an empty branch did not fail submission");
+}
+
+vexio::Task<> observe_parent_stop() {
+    bool first_destroyed = false;
+    bool second_destroyed = false;
+    auto result =
+        co_await vexio::when_any(delay(1h, FrameGuard{first_destroyed}),
+                                 delay(1h, FrameGuard{second_destroyed}));
+    check(!result &&
+              result.error() == vexio::make_error_code(vexio::Error::Cancelled),
+          "parent stop did not cancel the group");
+    check(first_destroyed && second_destroyed,
+          "parent stop returned with outstanding branches");
+}
+} // namespace
+
+int main() {
+    auto &loop = vexio::Loop::current();
+    vexio::spawn(loop, test_immediate_winner());
+    vexio::spawn(loop, test_winner_failure());
+    vexio::spawn(loop, test_partial_submission());
+    loop.run();
+
+    int fds[2];
+    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
+          "socketpair failed");
+    vexio::spawn(loop, test_timer_wins(fds[0], fds[1]));
+    loop.run();
+    ::close(fds[0]);
+    ::close(fds[1]);
+
+    std::stop_source source;
+    vexio::spawn(loop, observe_parent_stop(), source.get_token());
+    loop.run_once(); // Start the parent.
+    loop.run_once(); // Submit the branches.
+    loop.run_once(); // Register the timers.
+    check(source.request_stop(), "could not request parent stop");
+    loop.run();
+}

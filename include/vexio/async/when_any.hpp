@@ -1,95 +1,162 @@
 #pragma once
 
 #include "vexio/async/expected.hpp"
-#include "vexio/async/type_traits.hpp"
-#include <atomic>
-#include <cassert>
+#include "vexio/async/task.hpp"
 #include <coroutine>
 #include <cstddef>
+#include <exception>
+#include <optional>
 #include <stop_token>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
+
 namespace vexio {
 namespace detail {
-template <typename... Awaitables>
-struct WhenAny {
-    using RetType = Expected<std::variant<
-        typename detail::TaskTrait<Awaitables>::ExpectedRetType...>>;
+template <typename... Ts>
+using WhenAnyResult = Expected<std::variant<
+    std::conditional_t<std::is_void_v<Ts>, std::monostate, Ts>...>>;
 
-    std::atomic_flag flag_{};
-    std::stop_source src_;
-    std::tuple<
-        Expected<typename detail::TaskTrait<Awaitables>::ExpectedRetType>...>
-        outs_;
-    size_t winner_{sizeof...(Awaitables)};
-    ResumeContext *ctx_;
+template <typename... Ts>
+class WhenAnyAwaiter {
+    using Result = WhenAnyResult<Ts...>;
 
-    std::tuple<Awaitables...> awaitables_;
+    struct ForwardStop {
+        std::stop_source source;
 
-    explicit WhenAny(Awaitables &&...awaitables)
-        : awaitables_(std::forward<Awaitables>(awaitables)...) {
+        void operator()() noexcept {
+            source.request_stop();
+        }
+    };
+
+  public:
+    explicit WhenAnyAwaiter(Task<Expected<Ts>> &&...tasks)
+        : tasks_(std::move(tasks)...) {
     }
 
     bool await_ready() const noexcept {
         return false;
     }
 
-    void await_suspend(std::coroutine_handle<> handle) noexcept {
-        [this, handle]<size_t... Is>(std::index_sequence<Is...>,
-                                     Awaitables &&...awaitables) {
-            ctx_ = ResumeContext::create(
-                handle,
-                [](ResumeContext *ctx) {
-                    auto owner = reinterpret_cast<WhenAny *>(ctx->owner);
-                    if (!owner->flag_.test_and_set(std::memory_order_relaxed)) {
-                        owner->winner_ =
-                    }
-                },
-                this);
-        }(std::forward<Awaitables>(awaitables_)...);
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> caller) {
+        const auto &parent = caller.promise();
+        parent_id_ = parent.id;
+        parent_token_ = parent.token;
+        if (parent_token_.stop_requested()) {
+            return false;
+        }
+        upstream_stop_.emplace(parent_token_, ForwardStop{stop_source_});
 
-        ctx_ = ResumeContext::create(
-            handle,
-            [](ResumeContext *ctx) {
-                auto owner = reinterpret_cast<WhenAny *>(ctx->owner);
-                if (!owner->flag_.test_and_set(std::memory_order_relaxed)) {
-                    owner->winner_ =
-                }
-            },
-            this);
+        try {
+            submit_children(*parent.loop, std::index_sequence_for<Ts...>{});
+        } catch (...) {
+            // Submitted tasks still borrow this awaiter until they finish.
+            exception_ = std::current_exception();
+            stop_source_.request_stop();
+        }
+        return remaining_ != 0;
     }
 
-    auto await_resume() noexcept -> RetType {
-        assert(flag_.test(std::memory_order_relaxed));
-
-        RetType result;
-        ((winner_ == Is ? (void)result.emplace(std::in_place_index<Is>,
-                                               std::move(std::get<Is>(outs_)))
-                        : (void)0),
-         ...);
+    Result await_resume() {
+        if (exception_) {
+            std::rethrow_exception(exception_);
+        }
+        if (!winner_) {
+            return Unexpected{make_error_code(Error::Cancelled)};
+        }
+        return std::move_if_noexcept(result_.value());
     }
+
+  private:
+    template <std::size_t... Is>
+    void submit_children(Loop &loop, std::index_sequence<Is...>) {
+        (submit_child<Is>(loop), ...);
+    }
+
+    template <std::size_t I>
+    void submit_child(Loop &loop) {
+        submit_task(loop,
+                    std::move(std::get<I>(tasks_)),
+                    stop_source_.get_token(),
+                    TaskCompletion{.collect = collect<I>,
+                                   .result = this,
+                                   .cancel = cancel<I>,
+                                   .after_destroy = after_destroy<I>});
+        ++remaining_;
+    }
+
+    bool claim_winner(std::size_t index) noexcept {
+        if (winner_ || exception_ || parent_token_.stop_requested()) {
+            return false;
+        }
+        winner_ = index;
+        return true;
+    }
+
+    template <std::size_t I>
+    static void collect(std::coroutine_handle<> frame,
+                        void *destination) noexcept {
+        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
+        if (!group.claim_winner(I)) {
+            return;
+        }
+
+        using Value = std::tuple_element_t<I, std::tuple<Ts...>>;
+        using Promise = typename Task<Expected<Value>>::promise_type;
+        const auto handle =
+            std::coroutine_handle<Promise>::from_address(frame.address());
+        try {
+            auto &result = handle.promise().result(); // 一定是 Expected<T>
+            if (!result) {
+                group.result_.emplace(Unexpected{result.error()});
+            } else if constexpr (std::is_void_v<Value>) {
+                group.result_.emplace(std::in_place, std::in_place_index<I>);
+            } else {
+                group.result_.emplace(std::in_place,
+                                      std::in_place_index<I>,
+                                      std::move_if_noexcept(result.value()));
+            }
+        } catch (...) {
+            group.exception_ = std::current_exception();
+        }
+    }
+
+    template <std::size_t I>
+    static void cancel(void *destination) noexcept {
+        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
+        if (group.claim_winner(I)) {
+            group.result_.emplace(
+                Unexpected{make_error_code(Error::Cancelled)});
+        }
+    }
+
+    template <std::size_t I>
+    static Loop::TaskId after_destroy(void *destination) noexcept {
+        auto &group = *static_cast<WhenAnyAwaiter *>(destination);
+        if (group.winner_ == I) {
+            group.stop_source_.request_stop();
+        }
+        return --group.remaining_ == 0 ? group.parent_id_ : 0;
+    }
+
+    std::tuple<Task<Expected<Ts>>...> tasks_;
+    std::stop_source stop_source_;
+    std::stop_token parent_token_;
+    std::optional<std::stop_callback<ForwardStop>> upstream_stop_;
+    Loop::TaskId parent_id_{0};
+    std::size_t remaining_{0};
+    std::optional<std::size_t> winner_;
+    std::optional<Result> result_;
+    std::exception_ptr exception_;
 };
-
 } // namespace detail
 
-template <typename... Awaitables>
-auto when_any(Awaitables &&...awaitables) -> Task<Expected<
-    std::variant<typename detail::TaskTrait<Awaitables>::ExpectedRetType...>>> {
-    static_assert(sizeof...(Awaitables) > 0);
-    static_assert(((!std::is_same_v<
-                       typename detail::TaskTrait<Awaitables>::ExpectedRetType,
-                       std::monostate>) &&
-                   ...));
-
-    Expected<std::variant<
-        typename detail::TaskTrait<Awaitables>::ExpectedRetType...>>
-        result = co_await co_await detail::WhenAny{
-            std::index_sequence_for<Awaitables>{},
-            std::forward<Awaitables>(awaitables)...};
-
-    co_return result;
+template <typename... Ts>
+    requires(sizeof...(Ts) > 0)
+auto when_any(Task<Expected<Ts>>... tasks)
+    -> Task<detail::WhenAnyResult<Ts...>> {
+    co_return co_await detail::WhenAnyAwaiter<Ts...>{std::move(tasks)...};
 }
-
 } // namespace vexio

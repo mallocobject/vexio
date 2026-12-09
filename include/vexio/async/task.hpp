@@ -25,6 +25,12 @@ Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {});
 
 namespace detail {
 template <typename T>
+Loop::TaskId submit_task(Loop &loop,
+                         Task<T> &&task,
+                         std::stop_token token,
+                         TaskCompletion completion);
+
+template <typename T>
 inline constexpr bool is_expected_result = false;
 
 template <typename T>
@@ -120,7 +126,10 @@ class [[nodiscard]] Task : noncopyable {
     }
 
   private:
-    friend Loop::TaskId spawn<T>(Loop &, Task<T>, std::stop_token);
+    friend Loop::TaskId detail::submit_task<T>(Loop &,
+                                               Task<T> &&,
+                                               std::stop_token,
+                                               detail::TaskCompletion);
 
     detail::CoroutineFrame release() {
         if (!handle_) [[unlikely]] {
@@ -210,6 +219,14 @@ class [[nodiscard]] Task : noncopyable {
 };
 
 template <typename T>
+Loop::TaskId detail::submit_task(Loop &loop,
+                                 Task<T> &&task,
+                                 std::stop_token token,
+                                 TaskCompletion completion) {
+    return Task<T>::submit(loop, task.release(), std::move(token), completion);
+}
+
+template <typename T>
 Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token) {
     using Promise = typename Task<T>::promise_type;
     const auto collect = [](std::coroutine_handle<> frame, void *) {
@@ -219,8 +236,10 @@ Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token) {
             std::rethrow_exception(error);
         }
     };
-    return Task<T>::submit(loop, task.release(), std::move(token),
-                           detail::TaskCompletion{collect});
+    return detail::submit_task(loop,
+                               std::move(task),
+                               std::move(token),
+                               detail::TaskCompletion{collect});
 }
 
 template <typename T>
