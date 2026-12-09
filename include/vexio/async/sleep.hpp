@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vexio/async/expected.hpp"
 #include "vexio/async/loop.hpp"
 #include <chrono>
 #include <coroutine>
@@ -18,13 +19,17 @@ struct TimerAwaiter {
     }
 
     template <typename P>
-    void await_suspend(std::coroutine_handle<P> handle) {
+    bool await_suspend(std::coroutine_handle<P> handle) {
         const auto &task = handle.promise();
-        task.loop->call_after(duration_, task.id);
+        return task.loop->wait_for_timer(task, duration_, result_);
     }
 
-    void await_resume() noexcept {
+    Expected<> await_resume() noexcept {
+        return result_;
     }
+
+  private:
+    Expected<> result_;
 };
 } // namespace detail
 

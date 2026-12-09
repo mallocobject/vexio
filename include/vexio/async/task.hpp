@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vexio/async/expected.hpp"
 #include "vexio/async/loop.hpp"
 #include "vexio/async/task_context.hpp"
 #include "vexio/util/logger.hpp"
@@ -10,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -19,9 +21,15 @@ template <typename T>
 class Task;
 
 template <typename T>
-void spawn(Loop &loop, Task<T> task, std::stop_token token = {});
+Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {});
 
 namespace detail {
+template <typename T>
+inline constexpr bool is_expected_result = false;
+
+template <typename T>
+inline constexpr bool is_expected_result<Expected<T>> = true;
+
 struct TaskPromiseBase : public TaskContext {
     std::exception_ptr ep_{nullptr};
 
@@ -112,7 +120,7 @@ class [[nodiscard]] Task : noncopyable {
     }
 
   private:
-    friend void spawn<T>(Loop &, Task<T>, std::stop_token);
+    friend Loop::TaskId spawn<T>(Loop &, Task<T>, std::stop_token);
 
     detail::CoroutineFrame release() {
         if (!handle_) [[unlikely]] {
@@ -123,14 +131,14 @@ class [[nodiscard]] Task : noncopyable {
         return detail::CoroutineFrame{handle.address()};
     }
 
-    static void submit(Loop &loop,
-                       detail::CoroutineFrame frame,
-                       std::stop_token token,
-                       detail::TaskCompletion completion) {
+    static Loop::TaskId submit(Loop &loop,
+                               detail::CoroutineFrame frame,
+                               std::stop_token token,
+                               detail::TaskCompletion completion) {
         auto handle =
             std::coroutine_handle<promise_type>::from_address(frame.get());
-        loop.submit(std::move(frame), handle.promise(), std::move(token),
-                    completion);
+        return loop.submit(std::move(frame), handle.promise(), std::move(token),
+                           completion);
     }
 
     struct TaskAwaiter {
@@ -148,7 +156,7 @@ class [[nodiscard]] Task : noncopyable {
         void await_suspend(std::coroutine_handle<P> caller) {
             auto &parent = caller.promise();
             submit(*parent.loop, std::move(frame_), parent.token,
-                   detail::TaskCompletion{collect, this, parent.id});
+                   detail::TaskCompletion{collect, this, parent.id, cancel});
         }
 
         T await_resume() {
@@ -161,6 +169,20 @@ class [[nodiscard]] Task : noncopyable {
         }
 
       private:
+        static void cancel(void *destination) noexcept {
+            auto &awaiter = *static_cast<TaskAwaiter *>(destination);
+            const auto error = make_error_code(Error::Cancelled);
+            if constexpr (detail::is_expected_result<T>) {
+                awaiter.result_.emplace(Unexpected{error});
+            } else {
+                try {
+                    throw std::system_error(error);
+                } catch (...) {
+                    awaiter.exception_ = std::current_exception();
+                }
+            }
+        }
+
         static void collect(std::coroutine_handle<> frame,
                             void *destination) noexcept {
             auto &awaiter = *static_cast<TaskAwaiter *>(destination);
@@ -188,7 +210,7 @@ class [[nodiscard]] Task : noncopyable {
 };
 
 template <typename T>
-void spawn(Loop &loop, Task<T> task, std::stop_token token) {
+Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token) {
     using Promise = typename Task<T>::promise_type;
     const auto collect = [](std::coroutine_handle<> frame, void *) {
         const auto handle =
@@ -197,8 +219,8 @@ void spawn(Loop &loop, Task<T> task, std::stop_token token) {
             std::rethrow_exception(error);
         }
     };
-    Task<T>::submit(loop, task.release(), std::move(token),
-                    detail::TaskCompletion{collect});
+    return Task<T>::submit(loop, task.release(), std::move(token),
+                           detail::TaskCompletion{collect});
 }
 
 template <typename T>

@@ -1,36 +1,40 @@
 #pragma once
 
 #include "vexio/async/expected.hpp"
-#include "vexio/async/task_context.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
-#include <cassert>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <sys/epoll.h>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
 namespace vexio {
 namespace detail {
+enum class WaitId : std::uint64_t {};
+
 struct FdRegistration {
     inline static constexpr std::uint32_t ReadEvent{EPOLLIN};
     inline static constexpr std::uint32_t WriteEvent{EPOLLOUT};
 
     int fd_{-1};
-    TaskContext::TaskId task_id_{0};
-    std::uint32_t flags_{0};
+    WaitId wait_id_{};
+    std::uint32_t flags_{EPOLLONESHOT};
 };
 } // namespace detail
 
 class Poller : noncopyable {
   public:
-    Poller() : epfd_(::epoll_create1(0)) {
+    Poller() : epfd_(::epoll_create1(EPOLL_CLOEXEC)) {
+        if (epfd_ == -1) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "epoll_create1");
+        }
     }
 
     ~Poller() {
-        assert(epfd_);
         ::close(epfd_);
     }
 
@@ -55,9 +59,8 @@ class Poller : noncopyable {
         });
     }
 
-    auto wait(int timeout_ms)
-        -> Expected<std::vector<detail::TaskContext::TaskId>> {
-        std::vector<detail::TaskContext::TaskId> ready;
+    auto wait(int timeout_ms) -> Expected<std::vector<detail::WaitId>> {
+        std::vector<detail::WaitId> ready;
 
         if (evs_.empty()) {
             evs_.resize(64);
@@ -77,7 +80,7 @@ class Poller : noncopyable {
         }
 
         for (int i = 0; i < n; i++) {
-            ready.push_back(evs_[i].data.u64);
+            ready.push_back(static_cast<detail::WaitId>(evs_[i].data.u64));
         }
 
         return ready;
@@ -86,8 +89,8 @@ class Poller : noncopyable {
   private:
     Expected<> ctl(int op, const detail::FdRegistration &event) {
         epoll_event ev{};
-        ev.events = event.flags_ | EPOLLONESHOT;
-        ev.data.u64 = event.task_id_;
+        ev.events = event.flags_;
+        ev.data.u64 = static_cast<std::uint64_t>(event.wait_id_);
 
         if (::epoll_ctl(epfd_, op, event.fd_, &ev) == -1) {
             return Unexpected{from_errno(errno)};

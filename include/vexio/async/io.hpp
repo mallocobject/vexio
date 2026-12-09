@@ -4,33 +4,40 @@
 #include "vexio/async/loop.hpp"
 #include "vexio/async/poller.hpp"
 #include "vexio/async/task.hpp"
-#include "vexio/util/logger.hpp"
 #include <cerrno>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <stop_token>
 #include <sys/types.h>
 #include <unistd.h>
 namespace vexio {
 namespace detail {
-template <std::uint32_t EventType>
-struct FdAwaiter {
-    explicit FdAwaiter(int fd) {
-        registration_.fd_ = fd;
-
-        if constexpr (EventType == FdRegistration::ReadEvent) {
-            registration_.flags_ |= FdRegistration::ReadEvent;
-        } else if (EventType == FdRegistration::WriteEvent) {
-            registration_.flags_ |= FdRegistration::WriteEvent;
-        } else {
-            LOG_ERROR("unsupported event type");
-        }
+struct CurrentStopToken {
+    bool await_ready() const noexcept {
+        return false;
     }
 
-    ~FdAwaiter() {
-        if (loop_ != nullptr) {
-            (void)loop_->poller().remove(registration_);
-        }
+    template <typename P>
+    bool await_suspend(std::coroutine_handle<P> handle) noexcept {
+        token_ = handle.promise().token;
+        return false;
+    }
+
+    std::stop_token await_resume() const noexcept {
+        return token_;
+    }
+
+  private:
+    std::stop_token token_;
+};
+
+template <std::uint32_t EventType>
+struct FdAwaiter {
+    static_assert(EventType == FdRegistration::ReadEvent ||
+                  EventType == FdRegistration::WriteEvent);
+
+    explicit FdAwaiter(int fd) : fd_(fd) {
     }
 
     auto await_ready() const noexcept {
@@ -40,48 +47,53 @@ struct FdAwaiter {
     template <typename P>
     bool await_suspend(std::coroutine_handle<P> handle) {
         const auto &task = handle.promise();
-        registration_.task_id_ = task.id;
-        exp_ = task.loop->poller().add(registration_);
-        if (!exp_) {
-            return false;
-        }
-
-        loop_ = task.loop;
-        return true;
+        return task.loop->wait_for_fd(
+            task, FdRegistration{fd_, {}, EventType | EPOLLONESHOT}, result_);
     }
 
     Expected<> await_resume() noexcept {
-        return exp_;
+        return result_;
     }
 
   private:
-    FdRegistration registration_{};
-    Loop *loop_{nullptr};
-    Expected<> exp_;
+    int fd_;
+    Expected<> result_;
 };
 } // namespace detail
 
 inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
-    if (auto ready =
-            co_await detail::FdAwaiter<detail::FdRegistration::ReadEvent>{fd};
-        !ready) {
-        co_return Unexpected{ready.error()};
+    const auto token = co_await detail::CurrentStopToken{};
+    for (;;) {
+        if (auto ready =
+                co_await detail::FdAwaiter<detail::FdRegistration::ReadEvent>{
+                    fd};
+            !ready) {
+            co_return Unexpected{ready.error()};
+        }
+        if (token.stop_requested()) {
+            co_return Unexpected{make_error_code(Error::Cancelled)};
+        }
+
+        const ssize_t n = ::read(fd, buf, nbytes);
+        if (n >= 0) {
+            co_return static_cast<size_t>(n);
+        }
+
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            co_return Unexpected{from_errno(errno)};
+        }
     }
-
-    const ssize_t n = ::read(fd, buf, nbytes);
-
-    if (n < 0) {
-        co_return Unexpected{from_errno(errno)};
-    }
-
-    co_return static_cast<size_t>(n);
 }
 
 inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
+    const auto token = co_await detail::CurrentStopToken{};
     const char *data = reinterpret_cast<const char *>(buf);
     size_t written = 0;
 
     while (written < nbytes) {
+        if (token.stop_requested()) {
+            co_return Unexpected{make_error_code(Error::Cancelled)};
+        }
         const ssize_t n = ::write(fd, data + written, nbytes - written);
 
         if (n > 0) {

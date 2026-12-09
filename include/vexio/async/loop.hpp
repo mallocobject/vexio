@@ -2,18 +2,22 @@
 
 #include "vexio/async/poller.hpp"
 #include "vexio/async/task_context.hpp"
-#include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 namespace vexio {
 template <typename T>
@@ -32,26 +36,56 @@ struct TaskCompletion {
     void (*collect)(std::coroutine_handle<>, void *);
     void *result{nullptr};
     TaskContext::TaskId parent{0};
+    void (*cancel)(void *) noexcept{nullptr};
 };
 } // namespace detail
 
 class Loop : noncopyable {
+  public:
+    using TaskId = detail::TaskContext::TaskId;
+
+  private:
     template <typename T>
     friend class Task;
 
-    using TaskId = detail::TaskContext::TaskId;
+    using WaitId = detail::WaitId;
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
     using Duration = Clock::duration;
     using Milliseconds = std::chrono::milliseconds;
+    using Timers = std::multimap<TimePoint, WaitId>;
 
     enum class TaskState { Ready, Running, Waiting };
 
+    struct ForwardStop {
+        std::stop_source source;
+        std::atomic_bool &pending;
+
+        void operator()() noexcept {
+            source.request_stop();
+            pending.store(true, std::memory_order_release);
+        }
+    };
+
     struct TaskRecord {
+        TaskRecord(detail::CoroutineFrame handle,
+                   detail::TaskCompletion on_completion)
+            : frame(std::move(handle)), completion(on_completion) {
+        }
+
         detail::CoroutineFrame frame;
         detail::TaskCompletion completion;
+        std::stop_source stop_source;
+        std::optional<std::stop_callback<ForwardStop>> upstream_stop;
         TaskState state{TaskState::Ready};
         TaskId next_ready{0};
+        bool started{false};
+    };
+
+    struct WaitRecord {
+        TaskId task;
+        Expected<> *result;
+        std::variant<detail::FdRegistration, Timers::iterator> registration;
     };
 
   public:
@@ -60,15 +94,71 @@ class Loop : noncopyable {
         return instance;
     }
 
-    Poller &poller() noexcept {
-        return poller_;
+    bool cancel(TaskId id) {
+        if (this != &current()) {
+            throw std::logic_error("cancel tasks on the event loop's thread");
+        }
+
+        auto task = tasks_.find(id);
+        if (task == tasks_.end()) {
+            return false;
+        }
+
+        const bool requested = task->second.stop_source.request_stop();
+        if (requested) {
+            cancellation_pending_.store(true, std::memory_order_release);
+        }
+        return requested;
     }
 
-    void call_after(Duration duration, TaskId id) {
+    bool wait_for_fd(const detail::TaskContext &context,
+                     detail::FdRegistration registration,
+                     Expected<> &result) {
+        if (context.token.stop_requested()) {
+            result = Unexpected{make_error_code(Error::Cancelled)};
+            return false;
+        }
+
+        const WaitId id = allocate_wait_id();
+        registration.wait_id_ = id;
+        auto wait =
+            waits_.emplace(id, WaitRecord{context.id, &result, registration})
+                .first;
+        try {
+            result = poller_.add(registration);
+        } catch (...) {
+            waits_.erase(wait);
+            throw;
+        }
+        if (!result) {
+            waits_.erase(wait);
+            return false;
+        }
+
+        return true;
+    }
+
+    bool wait_for_timer(const detail::TaskContext &context,
+                        Duration duration,
+                        Expected<> &result) {
+        if (context.token.stop_requested()) {
+            result = Unexpected{make_error_code(Error::Cancelled)};
+            return false;
+        }
+
+        const WaitId id = allocate_wait_id();
         const auto now = Clock::now();
         const auto delay =
             std::clamp(duration, Duration::zero(), TimePoint::max() - now);
-        timers_.emplace(now + delay, id);
+        auto timer = timers_.emplace(now + delay, id);
+        try {
+            waits_.emplace(id, WaitRecord{context.id, &result, timer});
+        } catch (...) {
+            timers_.erase(timer);
+            throw;
+        }
+
+        return true;
     }
 
     void run() {
@@ -89,6 +179,8 @@ class Loop : noncopyable {
             return;
         }
 
+        cancel_pending_waits();
+
         int timeout_ms = -1;
         if (ready_head_ != 0) {
             timeout_ms = 0;
@@ -102,20 +194,17 @@ class Loop : noncopyable {
                     .count());
         }
 
-        if (auto exp = poller_.wait(timeout_ms)) {
-            for (TaskId id : *exp) {
-                make_ready(id);
-            }
-        } else {
-            LOG_ERROR("error happened: {}", exp.error().message());
+        auto events = poller_.wait(timeout_ms);
+        if (!events) {
+            throw std::system_error(events.error(), "epoll_wait");
+        }
+        for (WaitId id : *events) {
+            complete_wait(id, {});
         }
 
         const auto now = Clock::now();
         while (!timers_.empty() && timers_.begin()->first <= now) {
-            const auto timer = timers_.begin();
-            const auto id = timer->second;
-            timers_.erase(timer);
-            make_ready(id);
+            complete_wait(timers_.begin()->second, {});
         }
 
         // Jobs submitted during this batch run after the next I/O poll.
@@ -137,10 +226,10 @@ class Loop : noncopyable {
   private:
     Loop() = default;
 
-    void submit(detail::CoroutineFrame frame,
-                detail::TaskContext &context,
-                std::stop_token token,
-                detail::TaskCompletion completion) {
+    TaskId submit(detail::CoroutineFrame frame,
+                  detail::TaskContext &context,
+                  std::stop_token token,
+                  detail::TaskCompletion completion) {
         if (this != &current()) {
             throw std::logic_error("submit tasks on the event loop's thread");
         }
@@ -149,10 +238,54 @@ class Loop : noncopyable {
         }
 
         const auto id = next_task_id_++;
-        auto task =
-            tasks_.emplace(id, TaskRecord{std::move(frame), completion});
-        context = {this, id, std::move(token)};
-        enqueue(id, task.first->second);
+        auto entry = tasks_.try_emplace(id, std::move(frame), completion).first;
+        auto &task = entry->second;
+        context = {this, id, task.stop_source.get_token()};
+        if (token.stop_possible()) {
+            task.upstream_stop.emplace(
+                std::move(token),
+                ForwardStop{task.stop_source, cancellation_pending_});
+        }
+        enqueue(id, task);
+        return id;
+    }
+
+    WaitId allocate_wait_id() {
+        if (next_wait_id_ == 0) [[unlikely]] {
+            throw std::overflow_error("wait IDs exhausted");
+        }
+        return static_cast<WaitId>(next_wait_id_++);
+    }
+
+    void cancel_pending_waits() {
+        if (!cancellation_pending_.exchange(false, std::memory_order_acquire)) {
+            return;
+        }
+
+        for (auto wait = waits_.begin(); wait != waits_.end();) {
+            const auto current = wait++;
+            if (tasks_.at(current->second.task).stop_source.stop_requested()) {
+                complete_wait(current->first,
+                              Unexpected{make_error_code(Error::Cancelled)});
+            }
+        }
+    }
+
+    void complete_wait(WaitId id, Expected<> result) {
+        auto wait = waits_.extract(id);
+        if (wait.empty()) {
+            return;
+        }
+
+        auto &record = wait.mapped();
+        if (auto *fd = std::get_if<detail::FdRegistration>(&record.registration)) {
+            (void)poller_.remove(*fd);
+        } else {
+            timers_.erase(std::get<Timers::iterator>(record.registration));
+        }
+
+        *record.result = std::move(result);
+        make_ready(record.task);
     }
 
     void enqueue(TaskId id, TaskRecord &task) {
@@ -173,6 +306,13 @@ class Loop : noncopyable {
     }
 
     void run_task(TaskId id, TaskRecord &task) {
+        if (!task.started && task.stop_source.stop_requested()) {
+            // The promise has no result until the coroutine body has run.
+            finish_task(id, {});
+            return;
+        }
+
+        task.started = true;
         task.state = TaskState::Running;
         const auto handle =
             std::coroutine_handle<>::from_address(task.frame.get());
@@ -185,17 +325,30 @@ class Loop : noncopyable {
             return;
         }
 
+        finish_task(id, handle);
+    }
+
+    void finish_task(TaskId id, std::coroutine_handle<> handle) {
         auto finished = tasks_.extract(id);
         auto &completed = finished.mapped();
-        completed.completion.collect(handle, completed.completion.result);
+        completed.upstream_stop.reset();
+        if (handle) {
+            completed.completion.collect(handle, completed.completion.result);
+        } else if (completed.completion.cancel) {
+            completed.completion.cancel(completed.completion.result);
+        }
         completed.frame.reset();
         make_ready(completed.completion.parent);
     }
 
     Poller poller_{};
-    std::multimap<TimePoint, TaskId> timers_;
+    // The flag outlives the stop callbacks stored in tasks_.
+    std::atomic_bool cancellation_pending_{false};
+    Timers timers_;
     std::unordered_map<TaskId, TaskRecord> tasks_;
+    std::unordered_map<WaitId, WaitRecord> waits_;
     TaskId next_task_id_{1};
+    std::uint64_t next_wait_id_{1};
     TaskId ready_head_{0};
     TaskId ready_tail_{0};
     bool resuming_{false};
