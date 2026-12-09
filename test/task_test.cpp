@@ -8,8 +8,8 @@
 #include <cstddef>
 #include <iostream>
 #include <system_error>
-#include <thread>
 #include <unistd.h>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -44,18 +44,19 @@ vexio::Task<vexio::Expected<int>> task3() {
 }
 
 vexio::Task<vexio::Expected<int>> task2() {
-    int a = co_await co_await task3();
+    auto result = co_await task3();
+    if (!result) {
+        co_return vexio::Unexpected{result.error()};
+    }
     std::cout << "when happen error, need skip" << std::endl;
-    std::cout << a << std::endl;
+    std::cout << *result << std::endl;
 
-    co_return a;
+    co_return *result;
 }
 
 vexio::Task<vexio::Expected<>> task1() {
     auto task = task2();
-    auto exp = co_await task;
-
-    LOG_DEBUG("Task2 has finished: {}", task.handle().done());
+    auto exp = co_await std::move(task);
 
     auto _ = exp.transform_error([](std::error_code ec) {
         LOG_ERROR("{}", ec.message());
@@ -65,6 +66,7 @@ vexio::Task<vexio::Expected<>> task1() {
     co_await vexio::sleep_for(2s);
 
     std::cout << "finish" << std::endl;
+    co_return vexio::Expected<>{};
 }
 
 vexio::Task<> sleep_task3() {
@@ -99,12 +101,7 @@ vexio::Task<> sleep_task1() {
 }
 
 int main() {
-    auto task2 = sleep_task1().take();
-    task2.resume();
-    // auto task3 = sleep_task3().take();
-    // task3.resume();
-    while (true) {
-        vexio::Loop::loop().run_once();
-        std::this_thread::sleep_for(500ms);
-    }
+    auto &loop = vexio::Loop::current();
+    vexio::spawn(loop, sleep_task1());
+    loop.run();
 }

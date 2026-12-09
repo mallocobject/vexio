@@ -1,100 +1,52 @@
 #pragma once
 
-#include "vexio/async/expected.hpp"
+#include "vexio/async/loop.hpp"
+#include "vexio/async/task_context.hpp"
 #include "vexio/util/logger.hpp"
 #include "vexio/util/noncopyable.hpp"
-#include <algorithm>
 #include <cassert>
 #include <coroutine>
 #include <exception>
-#include <expected>
-#include <format>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace vexio {
 template <typename T>
 class Task;
 
+template <typename T>
+void spawn(Loop &loop, Task<T> task, std::stop_token token = {});
+
 namespace detail {
-struct TaskPromiseBase {
-    struct TaskFinalAwaiter {
-        constexpr auto await_ready() const noexcept -> bool {
-            return false;
-        }
-
-        template <typename T>
-        auto await_suspend(std::coroutine_handle<T> callee) const noexcept
-            -> std::coroutine_handle<> {
-            if (callee.promise().caller_) {
-                return callee.promise().caller_;
-            } else {
-                if (callee.promise().ep_) [[unlikely]] {
-                    try {
-                        std::rethrow_exception(callee.promise().ep_);
-                    } catch (const std::exception &ec) {
-                        VEXIO_ASSERT(
-                            false,
-                            std::format("catch exception: {}", ec.what()));
-                    } catch (...) {
-                        VEXIO_ASSERT(false, "catch unknown exception");
-                    }
-                }
-            }
-            callee.destroy();
-
-            return std::noop_coroutine();
-        }
-
-        // never be called
-        constexpr void await_resume() const noexcept {
-        }
-    };
-
-    std::coroutine_handle<> caller_{nullptr};
+struct TaskPromiseBase : public TaskContext {
     std::exception_ptr ep_{nullptr};
 
     constexpr auto initial_suspend() const noexcept -> std::suspend_always {
         return {};
     }
 
-    constexpr auto final_suspend() const noexcept -> TaskFinalAwaiter {
+    constexpr auto final_suspend() const noexcept -> std::suspend_always {
         return {};
     }
 
     auto unhandled_exception() noexcept {
-        ep_ = std::move(std::current_exception());
+        ep_ = std::current_exception();
         assert(ep_);
-    }
-
-    template <typename U>
-    auto await_transform(Task<U> &task) {
-        return task.operator co_await();
-    }
-
-    template <typename U>
-    auto await_transform(Task<U> &&task) {
-        return std::move(task).operator co_await();
-    }
-
-    template <typename A>
-    auto await_transform(A &&a) noexcept -> A {
-        return std::forward<A>(a);
     }
 };
 
 template <typename T = void>
 struct TaskPromise final : public TaskPromiseBase {
-    using TaskPromiseBase::await_transform;
-
     auto get_return_object() noexcept -> Task<T>;
 
     template <typename U>
-        requires std::is_assignable_v<T &, U>
+        requires std::is_constructible_v<T, U>
     void return_value(U &&val) {
-        val_ = std::forward<U>(val);
+        val_.emplace(std::forward<U>(val));
     }
 
     template <typename Self>
@@ -107,48 +59,11 @@ struct TaskPromise final : public TaskPromiseBase {
         return std::forward<Self>(self).val_.value();
     }
 
-    template <typename U>
-    auto await_transform(Expected<U> exp) {
-        struct {
-            Expected<U> exp_{};
-
-            bool await_ready() const noexcept {
-                return exp_.has_value();
-            }
-
-            auto
-            await_suspend(std::coroutine_handle<TaskPromise> handle) noexcept
-                -> std::coroutine_handle<> {
-                handle.promise().return_value(
-                    Unexpected{std::move(exp_.error())});
-
-                if (handle.promise().caller_) {
-                    return handle.promise().caller_;
-                }
-
-                LOG_ERROR("{}", exp_.error().message());
-                handle.destroy();
-
-                return std::noop_coroutine();
-            }
-
-            U await_resume() noexcept {
-                if constexpr (!std::is_same_v<U, void>) {
-                    return std::move(exp_.value());
-                }
-            }
-        } awaiter{std::move(exp)};
-
-        return awaiter;
-    }
-
     std::optional<T> val_{std::nullopt};
 };
 
 template <>
 struct TaskPromise<void> final : public TaskPromiseBase {
-    using TaskPromiseBase::await_transform;
-
     auto get_return_object() noexcept -> Task<void>;
 
     constexpr void return_void() const noexcept {
@@ -158,39 +73,6 @@ struct TaskPromise<void> final : public TaskPromiseBase {
         if (ep_) [[unlikely]] {
             std::rethrow_exception(ep_);
         }
-    }
-
-    template <typename U>
-    auto await_transform(Expected<U> exp) {
-        struct {
-            Expected<U> exp_{};
-
-            bool await_ready() const noexcept {
-                return exp_.has_value();
-            }
-
-            auto
-            await_suspend(std::coroutine_handle<TaskPromise> handle) noexcept
-                -> std::coroutine_handle<> {
-                if (handle.promise().caller_) {
-                    return handle.promise().caller_;
-                }
-
-                LOG_ERROR("{}", exp_.error().message());
-
-                handle.destroy();
-
-                return std::noop_coroutine();
-            }
-
-            U await_resume() noexcept {
-                if constexpr (!std::is_same_v<U, void>) {
-                    return std::move(exp_.value());
-                }
-            }
-        } awaiter{std::move(exp)};
-
-        return awaiter;
     }
 };
 } // namespace detail
@@ -225,62 +107,99 @@ class [[nodiscard]] Task : noncopyable {
         return *this;
     }
 
-    template <typename Self>
-    auto operator co_await(this Self &&self) noexcept {
-        return Awaitable<std::is_lvalue_reference_v<Self>>{self.handle_};
-    }
-
-    auto take() -> std::coroutine_handle<promise_type> {
-        if (!handle_) [[unlikely]] {
-            throw std::logic_error("handle is nullptr!");
-        }
-
-        return std::exchange(handle_, nullptr);
-    }
-
-    auto handle() const noexcept -> std::coroutine_handle<promise_type> {
-        return handle_;
-    }
-
-    void resume() const {
-        handle_.resume();
+    auto operator co_await() && {
+        return TaskAwaiter{release()};
     }
 
   private:
-    template <bool lvalue>
-    struct Awaitable {
-        std::coroutine_handle<promise_type> callee_{nullptr};
+    friend void spawn<T>(Loop &, Task<T>, std::stop_token);
 
-        Awaitable(std::coroutine_handle<promise_type> callee) noexcept
-            : callee_(callee) {
+    detail::CoroutineFrame release() {
+        if (!handle_) [[unlikely]] {
+            throw std::logic_error("cannot start an empty task");
+        }
+
+        const auto handle = std::exchange(handle_, nullptr);
+        return detail::CoroutineFrame{handle.address()};
+    }
+
+    static void submit(Loop &loop,
+                       detail::CoroutineFrame frame,
+                       std::stop_token token,
+                       detail::TaskCompletion completion) {
+        auto handle =
+            std::coroutine_handle<promise_type>::from_address(frame.get());
+        loop.submit(std::move(frame), handle.promise(), std::move(token),
+                    completion);
+    }
+
+    struct TaskAwaiter {
+        using Result = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
+
+        explicit TaskAwaiter(detail::CoroutineFrame frame) noexcept
+            : frame_(std::move(frame)) {
         }
 
         auto await_ready() const noexcept -> bool {
-            return !callee_ || callee_.done();
+            return false;
         }
 
         template <typename P>
-        auto await_suspend(std::coroutine_handle<P> caller)
-            -> std::coroutine_handle<> {
-            callee_.promise().caller_ = caller;
-            return callee_;
+        void await_suspend(std::coroutine_handle<P> caller) {
+            auto &parent = caller.promise();
+            submit(*parent.loop, std::move(frame_), parent.token,
+                   detail::TaskCompletion{collect, this, parent.id});
         }
 
-        decltype(auto) await_resume() {
-            if (!this->callee_) [[unlikely]] {
-                throw std::logic_error("handle is nullptr");
+        T await_resume() {
+            if (exception_) {
+                std::rethrow_exception(exception_);
             }
-
-            if constexpr (lvalue || std::is_same_v<T, void>) {
-                return this->callee_.promise().result();
-            } else {
-                return std::move(this->callee_.promise().result());
+            if constexpr (!std::is_void_v<T>) {
+                return std::move_if_noexcept(result_.value());
             }
         }
+
+      private:
+        static void collect(std::coroutine_handle<> frame,
+                            void *destination) noexcept {
+            auto &awaiter = *static_cast<TaskAwaiter *>(destination);
+            auto handle = std::coroutine_handle<promise_type>::from_address(
+                frame.address());
+            auto &promise = handle.promise();
+            try {
+                if constexpr (std::is_void_v<T>) {
+                    promise.result();
+                } else {
+                    awaiter.result_.emplace(
+                        std::move_if_noexcept(promise.result()));
+                }
+            } catch (...) {
+                awaiter.exception_ = std::current_exception();
+            }
+        }
+
+        detail::CoroutineFrame frame_;
+        std::optional<Result> result_;
+        std::exception_ptr exception_;
     };
 
     std::coroutine_handle<promise_type> handle_{nullptr};
 };
+
+template <typename T>
+void spawn(Loop &loop, Task<T> task, std::stop_token token) {
+    using Promise = typename Task<T>::promise_type;
+    const auto collect = [](std::coroutine_handle<> frame, void *) {
+        const auto handle =
+            std::coroutine_handle<Promise>::from_address(frame.address());
+        if (const auto &error = handle.promise().ep_; error) {
+            std::rethrow_exception(error);
+        }
+    };
+    Task<T>::submit(loop, task.release(), std::move(token),
+                    detail::TaskCompletion{collect});
+}
 
 template <typename T>
 inline auto detail::TaskPromise<T>::get_return_object() noexcept -> Task<T> {

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "vexio/async/context.hpp"
 #include "vexio/async/expected.hpp"
 #include "vexio/async/type_traits.hpp"
 #include <atomic>
@@ -76,9 +75,8 @@ struct WhenAny {
 } // namespace detail
 
 template <typename... Awaitables>
-auto when_any(Awaitables &&...awaitables)
-    -> Task<Expected<std::variant<
-        typename detail::TaskTrait<Awaitables>::ExpectedRetType...>>> {
+auto when_any(Awaitables &&...awaitables) -> Task<Expected<
+    std::variant<typename detail::TaskTrait<Awaitables>::ExpectedRetType...>>> {
     static_assert(sizeof...(Awaitables) > 0);
     static_assert(((!std::is_same_v<
                        typename detail::TaskTrait<Awaitables>::ExpectedRetType,

@@ -1,11 +1,10 @@
 #pragma once
 
-#include "vexio/async/context.hpp"
 #include "vexio/async/expected.hpp"
 #include "vexio/async/loop.hpp"
+#include "vexio/async/poller.hpp"
 #include "vexio/async/task.hpp"
 #include "vexio/util/logger.hpp"
-#include <cassert>
 #include <cerrno>
 #include <coroutine>
 #include <cstddef>
@@ -14,49 +13,60 @@
 #include <unistd.h>
 namespace vexio {
 namespace detail {
-template <uint32_t EventType>
-struct EventAwaiter {
-    EventContext event_{};
+template <std::uint32_t EventType>
+struct FdAwaiter {
+    explicit FdAwaiter(int fd) {
+        registration_.fd_ = fd;
 
-    explicit EventAwaiter(int fd) {
-        event_.fd_ = fd;
-
-        if constexpr (EventType == EventContext::ReadEvent) {
-            event_.flags_ |= EventContext::ReadEvent;
-        } else if (EventType == EventContext::WriteEvent) {
-            event_.flags_ |= EventContext::WriteEvent;
+        if constexpr (EventType == FdRegistration::ReadEvent) {
+            registration_.flags_ |= FdRegistration::ReadEvent;
+        } else if (EventType == FdRegistration::WriteEvent) {
+            registration_.flags_ |= FdRegistration::WriteEvent;
         } else {
             LOG_ERROR("unsupported event type");
         }
     }
 
-    ~EventAwaiter() {
-        (void)Loop::loop().poller().unregister_event(event_);
+    ~FdAwaiter() {
+        if (loop_ != nullptr) {
+            (void)loop_->poller().remove(registration_);
+        }
     }
 
     auto await_ready() const noexcept {
         return false;
     }
 
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        event_.ctx_ = ResumeContext::create(handle);
-        exp_ = Loop::loop().poller().register_event(event_);
-        return exp_.has_value();
+    template <typename P>
+    bool await_suspend(std::coroutine_handle<P> handle) {
+        const auto &task = handle.promise();
+        registration_.task_id_ = task.id;
+        exp_ = task.loop->poller().add(registration_);
+        if (!exp_) {
+            return false;
+        }
+
+        loop_ = task.loop;
+        return true;
     }
 
     Expected<> await_resume() noexcept {
-        delete event_.ctx_;
-        event_.ctx_ = nullptr;
         return exp_;
     }
 
   private:
+    FdRegistration registration_{};
+    Loop *loop_{nullptr};
     Expected<> exp_;
 };
 } // namespace detail
 
 inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
-    co_await co_await detail::EventAwaiter<EventContext::ReadEvent>{fd};
+    if (auto ready =
+            co_await detail::FdAwaiter<detail::FdRegistration::ReadEvent>{fd};
+        !ready) {
+        co_return Unexpected{ready.error()};
+    }
 
     const ssize_t n = ::read(fd, buf, nbytes);
 
@@ -91,7 +101,12 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
             co_return Unexpected{from_errno(errno)};
         }
 
-        co_await co_await detail::EventAwaiter<EventContext::WriteEvent>{fd};
+        if (auto ready =
+                co_await detail::FdAwaiter<detail::FdRegistration::WriteEvent>{
+                    fd};
+            !ready) {
+            co_return Unexpected{ready.error()};
+        }
     }
 
     co_return written;
