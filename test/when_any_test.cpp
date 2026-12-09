@@ -129,16 +129,34 @@ vexio::Task<> test_winner_failure() {
 vexio::Task<> test_partial_submission() {
     bool started = false;
     bool destroyed = false;
+    const auto result =
+        co_await vexio::when_any(immediate(7, started, FrameGuard{destroyed}),
+                                 vexio::Task<vexio::Expected<>>{});
+    check(!result &&
+              result.error() == vexio::make_error_code(vexio::Error::EmptyTask),
+          "when_any did not report an empty branch");
+    check(!started && destroyed,
+          "partial submission left an outstanding branch");
+
+    const auto empty =
+        co_await vexio::when_any(vexio::Task<vexio::Expected<>>{});
+    check(!empty &&
+              empty.error() == vexio::make_error_code(vexio::Error::EmptyTask),
+          "when_any did not report a failure before submitting any branch");
+}
+
+vexio::Task<> test_await_empty_task() {
+    const auto result = co_await vexio::Task<vexio::Expected<int>>{};
+    check(!result &&
+              result.error() == vexio::make_error_code(vexio::Error::EmptyTask),
+          "awaiting an empty fallible task did not return its error");
+
     try {
-        (void)co_await vexio::when_any(
-            immediate(7, started, FrameGuard{destroyed}),
-            vexio::Task<vexio::Expected<>>{});
+        co_await vexio::Task<>{};
     } catch (const std::logic_error &) {
-        check(!started && destroyed,
-              "partial submission left an outstanding branch");
         co_return;
     }
-    throw std::runtime_error("an empty branch did not fail submission");
+    throw std::runtime_error("awaiting an empty Task<> did not throw");
 }
 
 vexio::Task<> observe_parent_stop() {
@@ -157,6 +175,12 @@ vexio::Task<> observe_parent_stop() {
 
 int main() {
     auto &loop = vexio::Loop::current();
+    const auto empty = vexio::try_spawn(loop, vexio::Task<>{});
+    check(!empty &&
+              empty.error() == vexio::make_error_code(vexio::Error::EmptyTask),
+          "try_spawn did not report an empty task");
+    const auto submitted = vexio::try_spawn(loop, test_await_empty_task());
+    check(submitted && *submitted != 0, "try_spawn did not return a task ID");
     vexio::spawn(loop, test_immediate_winner());
     vexio::spawn(loop, test_winner_failure());
     vexio::spawn(loop, test_partial_submission());

@@ -103,7 +103,7 @@ class Loop : noncopyable {
     }
 
     bool cancel(TaskId id) {
-        if (this != &current()) {
+        if (this != &current()) [[unlikely]] {
             throw std::logic_error("cancel tasks on the event loop's thread");
         }
 
@@ -126,21 +126,15 @@ class Loop : noncopyable {
         auto &task = tasks_.at(context.id);
         const WaitId id = allocate_wait_id();
         registration.wait_id_ = id;
-        auto wait =
-            waits_.emplace(id, WaitRecord{context.id, &result, registration})
-                .first;
-        try {
-            result = poller_.add(registration);
-        } catch (...) {
-            waits_.erase(wait);
-            throw;
-        }
-        if (!result) {
-            waits_.erase(wait);
+
+        if (result = poller_.add(registration); !result) {
             return false;
         }
 
+        waits_.emplace(id, WaitRecord{context.id, &result, registration}).first;
+
         task.active_wait = id;
+
         return true;
     }
 
@@ -158,14 +152,11 @@ class Loop : noncopyable {
         const auto delay =
             std::clamp(duration, Duration::zero(), TimePoint::max() - now);
         auto timer = timers_.emplace(now + delay, id);
-        try {
-            waits_.emplace(id, WaitRecord{context.id, &result, timer});
-        } catch (...) {
-            timers_.erase(timer);
-            throw;
-        }
+
+        waits_.emplace(id, WaitRecord{context.id, &result, timer});
 
         task.active_wait = id;
+
         return true;
     }
 
@@ -176,16 +167,25 @@ class Loop : noncopyable {
     }
 
     void run_once() {
-        if (this != &current()) {
+        if (this != &current()) [[unlikely]] {
             throw std::logic_error("drive the event loop on its own thread");
         }
-        if (resuming_) {
-            throw std::logic_error(
-                "a running task cannot drive its event loop");
+        if (running_) [[unlikely]] {
+            throw std::logic_error("the event loop is already running");
         }
         if (tasks_.empty()) {
             return;
         }
+
+        struct ResetRunning {
+            bool &running;
+            ~ResetRunning() {
+                running = false;
+            }
+        };
+
+        running_ = true;
+        const ResetRunning reset_running{running_};
 
         cancel_pending_waits();
 
@@ -203,7 +203,7 @@ class Loop : noncopyable {
         }
 
         auto events = poller_.wait(timeout_ms);
-        if (!events) {
+        if (!events) [[unlikely]] {
             throw std::system_error(events.error(), "epoll_wait");
         }
         for (WaitId id : *events) {
@@ -238,7 +238,7 @@ class Loop : noncopyable {
                   detail::TaskContext &context,
                   std::stop_token token,
                   detail::TaskCompletion completion) {
-        if (this != &current()) {
+        if (this != &current()) [[unlikely]] {
             throw std::logic_error("submit tasks on the event loop's thread");
         }
         if (next_task_id_ == 0) [[unlikely]] {
@@ -347,9 +347,7 @@ class Loop : noncopyable {
         task.state = TaskState::Running;
         const auto handle =
             std::coroutine_handle<>::from_address(task.frame.get());
-        resuming_ = true;
         handle.resume();
-        resuming_ = false;
 
         if (!handle.done()) {
             task.state = TaskState::Waiting;
@@ -387,6 +385,6 @@ class Loop : noncopyable {
     std::uint64_t next_wait_id_{1};
     TaskId ready_head_{0};
     TaskId ready_tail_{0};
-    bool resuming_{false};
+    bool running_{false};
 };
 } // namespace vexio

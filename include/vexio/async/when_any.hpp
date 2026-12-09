@@ -43,14 +43,16 @@ class WhenAnyAwaiter {
     bool await_suspend(std::coroutine_handle<Promise> caller) {
         const auto &parent = caller.promise();
         parent_id_ = parent.id;
-        parent_token_ = parent.token;
-        if (parent_token_.stop_requested()) {
+        if (parent.token.stop_requested()) {
             return false;
         }
-        upstream_stop_.emplace(parent_token_, ForwardStop{stop_source_});
+        upstream_stop_.emplace(parent.token, ForwardStop{stop_source_});
 
         try {
-            submit_children(*parent.loop, std::index_sequence_for<Ts...>{});
+            if (!submit_children(*parent.loop,
+                                 std::index_sequence_for<Ts...>{})) {
+                stop_source_.request_stop();
+            }
         } catch (...) {
             // Submitted tasks still borrow this awaiter until they finish.
             exception_ = std::current_exception();
@@ -63,7 +65,7 @@ class WhenAnyAwaiter {
         if (exception_) {
             std::rethrow_exception(exception_);
         }
-        if (!winner_) {
+        if (!result_) {
             return Unexpected{make_error_code(Error::Cancelled)};
         }
         return std::move_if_noexcept(result_.value());
@@ -71,24 +73,30 @@ class WhenAnyAwaiter {
 
   private:
     template <std::size_t... Is>
-    void submit_children(Loop &loop, std::index_sequence<Is...>) {
-        (submit_child<Is>(loop), ...);
+    bool submit_children(Loop &loop, std::index_sequence<Is...>) {
+        return (submit_child<Is>(loop) && ...);
     }
 
     template <std::size_t I>
-    void submit_child(Loop &loop) {
-        submit_task(loop,
-                    std::move(std::get<I>(tasks_)),
-                    stop_source_.get_token(),
-                    TaskCompletion{.collect = collect<I>,
-                                   .result = this,
-                                   .cancel = cancel<I>,
-                                   .after_destroy = after_destroy<I>});
+    bool submit_child(Loop &loop) {
+        const auto submitted =
+            submit_task(loop,
+                        std::move(std::get<I>(tasks_)),
+                        stop_source_.get_token(),
+                        TaskCompletion{.collect = collect<I>,
+                                       .result = this,
+                                       .cancel = cancel<I>,
+                                       .after_destroy = after_destroy<I>});
+        if (!submitted) [[unlikely]] {
+            result_.emplace(Unexpected{submitted.error()});
+            return false;
+        }
         ++remaining_;
+        return true;
     }
 
     bool claim_winner(std::size_t index) noexcept {
-        if (winner_ || exception_ || parent_token_.stop_requested()) {
+        if (winner_ || stop_source_.stop_requested()) {
             return false;
         }
         winner_ = index;
@@ -143,7 +151,6 @@ class WhenAnyAwaiter {
 
     std::tuple<Task<Expected<Ts>>...> tasks_;
     std::stop_source stop_source_;
-    std::stop_token parent_token_;
     std::optional<std::stop_callback<ForwardStop>> upstream_stop_;
     Loop::TaskId parent_id_{0};
     std::size_t remaining_{0};

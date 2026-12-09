@@ -20,15 +20,13 @@ namespace vexio {
 template <typename T>
 class Task;
 
-template <typename T>
-Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {});
-
 namespace detail {
 template <typename T>
-Loop::TaskId submit_task(Loop &loop,
-                         Task<T> &&task,
-                         std::stop_token token,
-                         TaskCompletion completion);
+Expected<Loop::TaskId>
+submit_task(Loop &loop,
+            Task<T> &&task,
+            std::stop_token token,
+            TaskCompletion completion);
 
 template <typename T>
 inline constexpr bool is_expected_result = false;
@@ -126,24 +124,25 @@ class [[nodiscard]] Task : noncopyable {
     }
 
   private:
-    friend Loop::TaskId detail::submit_task<T>(Loop &,
-                                               Task<T> &&,
-                                               std::stop_token,
-                                               detail::TaskCompletion);
+    friend Expected<Loop::TaskId>
+    detail::submit_task<T>(Loop &,
+                           Task<T> &&,
+                           std::stop_token,
+                           detail::TaskCompletion);
 
-    detail::CoroutineFrame release() {
-        if (!handle_) [[unlikely]] {
-            throw std::logic_error("cannot start an empty task");
-        }
-
+    detail::CoroutineFrame release() noexcept {
         const auto handle = std::exchange(handle_, nullptr);
         return detail::CoroutineFrame{handle.address()};
     }
 
-    static Loop::TaskId submit(Loop &loop,
-                               detail::CoroutineFrame frame,
-                               std::stop_token token,
-                               detail::TaskCompletion completion) {
+    static Expected<Loop::TaskId>
+    submit(Loop &loop,
+           detail::CoroutineFrame frame,
+           std::stop_token token,
+           detail::TaskCompletion completion) {
+        if (!frame) [[unlikely]] {
+            return Unexpected{make_error_code(Error::EmptyTask)};
+        }
         auto handle =
             std::coroutine_handle<promise_type>::from_address(frame.get());
         return loop.submit(std::move(frame), handle.promise(), std::move(token),
@@ -162,10 +161,20 @@ class [[nodiscard]] Task : noncopyable {
         }
 
         template <typename P>
-        void await_suspend(std::coroutine_handle<P> caller) {
+        bool await_suspend(std::coroutine_handle<P> caller) {
             auto &parent = caller.promise();
-            submit(*parent.loop, std::move(frame_), parent.token,
-                   detail::TaskCompletion{collect, this, parent.id, cancel});
+            const auto submitted =
+                submit(*parent.loop, std::move(frame_), parent.token,
+                       detail::TaskCompletion{collect, this, parent.id, cancel});
+            if (!submitted) [[unlikely]] {
+                if constexpr (detail::is_expected_result<T>) {
+                    result_.emplace(Unexpected{submitted.error()});
+                    return false;
+                } else {
+                    throw std::logic_error(submitted.error().message());
+                }
+            }
+            return true;
         }
 
         T await_resume() {
@@ -219,15 +228,19 @@ class [[nodiscard]] Task : noncopyable {
 };
 
 template <typename T>
-Loop::TaskId detail::submit_task(Loop &loop,
-                                 Task<T> &&task,
-                                 std::stop_token token,
-                                 TaskCompletion completion) {
+Expected<Loop::TaskId>
+detail::submit_task(Loop &loop,
+                    Task<T> &&task,
+                    std::stop_token token,
+                    TaskCompletion completion) {
     return Task<T>::submit(loop, task.release(), std::move(token), completion);
 }
 
+// Submit a detached task on the loop's owner thread. Task-body exceptions
+// propagate from Loop::run() or Loop::run_once().
 template <typename T>
-Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token) {
+[[nodiscard]] Expected<Loop::TaskId>
+try_spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
     using Promise = typename Task<T>::promise_type;
     const auto collect = [](std::coroutine_handle<> frame, void *) {
         const auto handle =
@@ -240,6 +253,15 @@ Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token) {
                                std::move(task),
                                std::move(token),
                                detail::TaskCompletion{collect});
+}
+
+template <typename T>
+Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
+    const auto submitted = try_spawn(loop, std::move(task), std::move(token));
+    if (!submitted) [[unlikely]] {
+        throw std::logic_error(submitted.error().message());
+    }
+    return *submitted;
 }
 
 template <typename T>

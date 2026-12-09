@@ -13,6 +13,7 @@ enum class Error : int {
     AlreadyStarted,    // 资源已注册或任务已启动 (EEXIST)
     InvalidOperation,  // 无效操作 (ENOENT, EBADF, EPERM)
     ResourceExhausted, // 系统资源耗尽 (EMFILE, ENFILE, ENOSPC)
+    EmptyTask,         // 提交的任务没有协程帧
 };
 
 inline const std::error_category &error_category() {
@@ -43,6 +44,8 @@ inline const std::error_category &error_category() {
                        "(ENOENT/EBADF/EPERM)";
             case ResourceExhausted:
                 return "System resource (FD/Memory/Watch) exhausted";
+            case EmptyTask:
+                return "cannot start an empty task";
             default:
                 return "Unknown core error";
             }
