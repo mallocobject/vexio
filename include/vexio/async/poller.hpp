@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <sys/epoll.h>
 #include <system_error>
 #include <unistd.h>
@@ -29,8 +30,8 @@ class Poller : noncopyable {
   public:
     Poller() : epfd_(::epoll_create1(EPOLL_CLOEXEC)) {
         if (epfd_ == -1) {
-            throw std::system_error(errno, std::generic_category(),
-                                    "epoll_create1");
+            throw std::system_error(
+                errno, std::generic_category(), "epoll_create1");
         }
     }
 
@@ -59,13 +60,11 @@ class Poller : noncopyable {
         });
     }
 
-    auto wait(int timeout_ms) -> Expected<std::vector<detail::WaitId>> {
-        std::vector<detail::WaitId> ready;
-
+    // The returned view is valid until the next wait() or Poller destruction.
+    auto wait(int timeout_ms) -> Expected<std::span<const detail::WaitId>> {
         if (evs_.empty()) {
             evs_.resize(64);
         }
-        ready.reserve(registered_);
 
         const int n = ::epoll_wait(
             epfd_, evs_.data(), static_cast<int>(evs_.size()), timeout_ms);
@@ -79,11 +78,18 @@ class Poller : noncopyable {
             return {};
         }
 
-        for (int i = 0; i < n; i++) {
-            ready.push_back(static_cast<detail::WaitId>(evs_[i].data.u64));
+        const auto count = static_cast<std::size_t>(n);
+        if (ready_.size() < count) {
+            const std::size_t size = ready_.size();
+            const auto grow = size < 1024 ? size * 2 : size + size / 2;
+            ready_.resize(std::max({count, grow, std::size_t{64}}));
         }
 
-        return ready;
+        for (std::size_t i = 0; i < count; ++i) {
+            ready_[i] = static_cast<detail::WaitId>(evs_[i].data.u64);
+        }
+
+        return std::span<const detail::WaitId>{ready_.data(), count};
     }
 
   private:
@@ -102,5 +108,6 @@ class Poller : noncopyable {
     int epfd_{-1};
     size_t registered_{0};
     std::vector<epoll_event> evs_;
+    std::vector<detail::WaitId> ready_;
 };
 } // namespace vexio

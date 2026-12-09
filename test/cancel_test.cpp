@@ -70,6 +70,27 @@ vexio::Task<> cancel_other(vexio::Loop &loop, vexio::Loop::TaskId id) {
     co_return;
 }
 
+void test_large_first_ready_batch(vexio::Loop &loop) {
+    constexpr std::size_t count = 65;
+    std::array<SocketPair, count> sockets;
+    std::array<char, count> bytes{};
+    std::array<vexio::Expected<size_t>, count> results;
+    for (std::size_t i = 0; i < count; ++i) {
+        vexio::spawn(loop, read_branch(sockets[i].fds[0], bytes[i], results[i]));
+    }
+    loop.run_once(); // Start the parents.
+    loop.run_once(); // Register the fd waits.
+
+    for (auto &pair : sockets) {
+        check(::write(pair.fds[1], "v", 1) == 1, "socket write failed");
+    }
+    loop.run();
+    for (std::size_t i = 0; i < count; ++i) {
+        check(results[i] && *results[i] == 1 && bytes[i] == 'v',
+              "large ready batch lost a read");
+    }
+}
+
 void test_queued_and_nested_cancellation(vexio::Loop &loop) {
     bool started = false;
     const auto queued = vexio::spawn(loop, mark_started(started));
@@ -194,6 +215,7 @@ void test_write_cancellation(vexio::Loop &loop) {
 
 int main() {
     auto &loop = vexio::Loop::current();
+    test_large_first_ready_batch(loop);
     test_queued_and_nested_cancellation(loop);
     test_timer_cancellation(loop);
     test_cancel_second_wait(loop);
