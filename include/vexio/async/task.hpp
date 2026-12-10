@@ -131,9 +131,6 @@ class [[nodiscard]] Task : noncopyable {
     using promise_type = detail::TaskPromise<T>;
 
     Task() = default;
-    explicit Task(std::coroutine_handle<promise_type> handle)
-        : handle_(handle) {
-    }
     ~Task() {
         if (handle_) {
             handle_.destroy();
@@ -160,11 +157,16 @@ class [[nodiscard]] Task : noncopyable {
     }
 
   private:
+    friend promise_type;
     friend Expected<Loop::TaskId>
     detail::submit_task<T>(Loop &,
                            Task<T> &&,
                            std::stop_token,
                            detail::TaskCompletion);
+
+    explicit Task(std::coroutine_handle<promise_type> handle)
+        : handle_(handle) {
+    }
 
     detail::CoroutineFrame release() noexcept {
         const auto handle = std::exchange(handle_, nullptr);

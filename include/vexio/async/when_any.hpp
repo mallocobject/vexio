@@ -13,11 +13,11 @@
 #include <variant>
 
 namespace vexio {
-namespace detail {
 template <typename... Ts>
 using WhenAnyResult = Expected<std::variant<
     std::conditional_t<std::is_void_v<Ts>, std::monostate, Ts>...>>;
 
+namespace detail {
 template <typename... Ts>
 class WhenAnyAwaiter {
     using Result = WhenAnyResult<Ts...>;
@@ -163,7 +163,7 @@ class WhenAnyAwaiter {
 template <typename... Ts>
     requires(sizeof...(Ts) > 0)
 auto when_any(Task<Expected<Ts>>... tasks)
-    -> Task<detail::WhenAnyResult<Ts...>> {
+    -> Task<WhenAnyResult<Ts...>> {
     co_return co_await detail::WhenAnyAwaiter<Ts...>{std::move(tasks)...};
 }
 } // namespace vexio

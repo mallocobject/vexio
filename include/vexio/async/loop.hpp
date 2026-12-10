@@ -26,6 +26,12 @@ template <typename T>
 class Task;
 
 namespace detail {
+template <std::uint32_t EventType>
+struct FdAwaiter;
+
+template <typename Dura>
+struct TimerAwaiter;
+
 template <typename T>
 struct TaskPromise;
 
@@ -55,6 +61,10 @@ class Loop : noncopyable {
     friend class Task;
     template <typename T>
     friend struct detail::TaskPromise;
+    template <std::uint32_t EventType>
+    friend struct detail::FdAwaiter;
+    template <typename Dura>
+    friend struct detail::TimerAwaiter;
 
     using WaitId = detail::WaitId;
     using Clock = std::chrono::steady_clock;
@@ -118,51 +128,6 @@ class Loop : noncopyable {
         }
 
         return request_stop(id, task->second.stop_source);
-    }
-
-    bool wait_for_fd(const detail::TaskContext &context,
-                     detail::FdRegistration registration,
-                     Expected<> &result) {
-        if (context.token.stop_requested()) {
-            result = Unexpected{make_error_code(Error::Cancelled)};
-            return false;
-        }
-
-        auto &task = tasks_.at(context.id);
-        const WaitId id = allocate_wait_id();
-        registration.wait_id_ = id;
-
-        if (result = poller_.add(registration); !result) {
-            return false;
-        }
-
-        waits_.emplace(id, WaitRecord{context.id, &result, registration}).first;
-
-        task.active_wait = id;
-
-        return true;
-    }
-
-    bool wait_for_timer(const detail::TaskContext &context,
-                        Duration duration,
-                        Expected<> &result) {
-        if (context.token.stop_requested()) {
-            result = Unexpected{make_error_code(Error::Cancelled)};
-            return false;
-        }
-
-        auto &task = tasks_.at(context.id);
-        const WaitId id = allocate_wait_id();
-        const auto now = Clock::now();
-        const auto delay =
-            std::clamp(duration, Duration::zero(), TimePoint::max() - now);
-        auto timer = timers_.emplace(now + delay, id);
-
-        waits_.emplace(id, WaitRecord{context.id, &result, timer});
-
-        task.active_wait = id;
-
-        return true;
     }
 
     void run() {
@@ -271,6 +236,51 @@ class Loop : noncopyable {
         return id;
     }
 
+    bool wait_for_fd(const detail::TaskContext &context,
+                     detail::FdRegistration registration,
+                     Expected<> &result) {
+        if (context.token.stop_requested()) {
+            result = Unexpected{make_error_code(Error::Cancelled)};
+            return false;
+        }
+
+        auto &task = tasks_.at(context.id);
+        const WaitId id = allocate_wait_id();
+        registration.wait_id_ = id;
+
+        if (result = poller_.add(registration); !result) {
+            return false;
+        }
+
+        waits_.emplace(id, WaitRecord{context.id, &result, registration}).first;
+
+        task.active_wait = id;
+
+        return true;
+    }
+
+    bool wait_for_timer(const detail::TaskContext &context,
+                        Duration duration,
+                        Expected<> &result) {
+        if (context.token.stop_requested()) {
+            result = Unexpected{make_error_code(Error::Cancelled)};
+            return false;
+        }
+
+        auto &task = tasks_.at(context.id);
+        const WaitId id = allocate_wait_id();
+        const auto now = Clock::now();
+        const auto delay =
+            std::clamp(duration, Duration::zero(), TimePoint::max() - now);
+        auto timer = timers_.emplace(now + delay, id);
+
+        waits_.emplace(id, WaitRecord{context.id, &result, timer});
+
+        task.active_wait = id;
+
+        return true;
+    }
+
     WaitId allocate_wait_id() {
         if (next_wait_id_ == 0) [[unlikely]] {
             throw std::overflow_error("wait IDs exhausted");
@@ -343,7 +353,8 @@ class Loop : noncopyable {
 
     void mark_short_circuited(TaskId id) noexcept {
         auto &task = tasks_.at(id);
-        assert(task.state == TaskState::Running && task.active_wait == WaitId{});
+        assert(task.state == TaskState::Running &&
+               task.active_wait == WaitId{});
         task.state = TaskState::ShortCircuited;
     }
 
@@ -386,7 +397,7 @@ class Loop : noncopyable {
         make_ready(parent);
     }
 
-    Poller poller_{};
+    detail::Poller poller_{};
     // The queue outlives the stop callbacks stored in tasks_.
     std::vector<TaskId> pending_cancellations_;
     Timers timers_;

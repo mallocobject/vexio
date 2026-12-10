@@ -75,7 +75,7 @@ inline Task<Expected<size_t>> read(int fd, void *buf, size_t nbytes) {
         }
 
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-            co_return Unexpected{from_errno(errno)};
+            co_return Unexpected{detail::from_errno(errno)};
         }
     }
 }
@@ -97,7 +97,7 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
         }
 
         if (n == 0) {
-            co_return Unexpected{from_errno(EIO)};
+            co_return Unexpected{detail::from_errno(EIO)};
         }
 
         if (errno == EINTR) {
@@ -105,7 +105,7 @@ inline Task<Expected<size_t>> write(int fd, const void *buf, size_t nbytes) {
         }
 
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            co_return Unexpected{from_errno(errno)};
+            co_return Unexpected{detail::from_errno(errno)};
         }
 
         co_awaits detail::FdAwaiter<detail::FdRegistration::WriteEvent>{fd};

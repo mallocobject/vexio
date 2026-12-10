@@ -12,8 +12,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace vexio {
-namespace detail {
+namespace vexio::detail {
 enum class WaitId : std::uint64_t {};
 
 struct FdRegistration {
@@ -24,7 +23,6 @@ struct FdRegistration {
     WaitId wait_id_{};
     std::uint32_t flags_{EPOLLONESHOT};
 };
-} // namespace detail
 
 class Poller : noncopyable {
   public:
@@ -39,7 +37,7 @@ class Poller : noncopyable {
         ::close(epfd_);
     }
 
-    Expected<> add(const detail::FdRegistration &event) {
+    Expected<> add(const FdRegistration &event) {
         if (evs_.size() <= registered_) {
             const size_t grow = evs_.size() < 1024
                                     ? evs_.size() * 2
@@ -50,18 +48,18 @@ class Poller : noncopyable {
         return ctl(EPOLL_CTL_ADD, event).transform([this]() { ++registered_; });
     }
 
-    Expected<> modify(const detail::FdRegistration &event) {
+    Expected<> modify(const FdRegistration &event) {
         return ctl(EPOLL_CTL_MOD, event);
     }
 
-    Expected<> remove(const detail::FdRegistration &event) {
+    Expected<> remove(const FdRegistration &event) {
         return ctl(EPOLL_CTL_DEL, event).transform([this]() {
             this->registered_--;
         });
     }
 
     // The returned view is valid until the next wait() or Poller destruction.
-    auto wait(int timeout_ms) -> Expected<std::span<const detail::WaitId>> {
+    auto wait(int timeout_ms) -> Expected<std::span<const WaitId>> {
         if (evs_.empty()) {
             evs_.resize(64);
         }
@@ -86,14 +84,14 @@ class Poller : noncopyable {
         }
 
         for (std::size_t i = 0; i < count; ++i) {
-            ready_[i] = static_cast<detail::WaitId>(evs_[i].data.u64);
+            ready_[i] = static_cast<WaitId>(evs_[i].data.u64);
         }
 
-        return std::span<const detail::WaitId>{ready_.data(), count};
+        return std::span<const WaitId>{ready_.data(), count};
     }
 
   private:
-    Expected<> ctl(int op, const detail::FdRegistration &event) {
+    Expected<> ctl(int op, const FdRegistration &event) {
         epoll_event ev{};
         ev.events = event.flags_;
         ev.data.u64 = static_cast<std::uint64_t>(event.wait_id_);
@@ -108,6 +106,6 @@ class Poller : noncopyable {
     int epfd_{-1};
     size_t registered_{0};
     std::vector<epoll_event> evs_;
-    std::vector<detail::WaitId> ready_;
+    std::vector<WaitId> ready_;
 };
-} // namespace vexio
+} // namespace vexio::detail
