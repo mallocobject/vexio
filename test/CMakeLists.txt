@@ -15,3 +15,7 @@ target_link_libraries(when_any_test PRIVATE vexio::vexio)
 
 add_executable(expected_await_test expected_await_test.cpp)
 target_link_libraries(expected_await_test PRIVATE vexio::vexio)
+
+find_package(Threads REQUIRED)
+add_executable(logger_test logger_test.cpp)
+target_link_libraries(logger_test PRIVATE vexio::vexio Threads::Threads)

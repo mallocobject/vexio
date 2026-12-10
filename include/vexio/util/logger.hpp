@@ -4,6 +4,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -19,6 +20,7 @@
 #include <format>
 #include <functional>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <source_location>
@@ -37,85 +39,41 @@
 #define FWRITE_UNLOCKED fwrite_unlocked
 #endif
 
+#if defined(ERROR)
+#undef ERROR
+#endif
+
+#define _FOREACH_LOG_LEVEL(f)                                                  \
+    f(TRACE) f(DEBUG) f(INFO) f(WARN) f(ERROR) f(FATAL)
+
+namespace vexio {
+enum class LogLevel : std::uint8_t {
+#define _FUNCTION(name) name,
+    _FOREACH_LOG_LEVEL(_FUNCTION)
+#undef _FUNCTION
+};
+} // namespace vexio
+
 namespace detail {
+using ::vexio::LogLevel;
+
 struct LogBlock {
     inline constexpr static size_t kCap = 64 * 1024;
 
-    bool append(std::string_view s) {
-        if (len + s.size() > kCap) {
-            return false;
-        }
-        memcpy(data + len, s.data(), s.size());
-        len += s.size();
-        return true;
+    void append_from(std::string_view &message) noexcept {
+        const size_t bytes = std::min(message.size(), remaining());
+        std::memcpy(data + len, message.data(), bytes);
+        len += bytes;
+        message.remove_prefix(bytes);
     }
 
-    void clear() noexcept {
-        len = 0;
-    }
-
-    bool empty() const noexcept {
-        return len == 0;
+    size_t remaining() const noexcept {
+        return kCap - len;
     }
 
     size_t len{0};
     char data[kCap]{0};
 };
-
-// SPSC
-template <typename T>
-class SpscQueue {
-  public:
-    struct Node {
-        Node(T &&v, Node *n) : value(std::move(v)), next(n) {
-        }
-
-        T value;
-        Node *next;
-    };
-
-    // ---- Producer(single thread) ----
-    void push(T v) {
-        auto *n = new Node(std::move(v), pending_);
-        if (!pending_tail_) {
-            pending_tail_ = n;
-        }
-        pending_ = n;
-    }
-
-    void flush() {
-        if (!pending_) {
-            return;
-        }
-        pending_tail_->next = head_.load(std::memory_order_acquire);
-        head_.store(pending_, std::memory_order_release);
-        pending_ = nullptr;
-        pending_tail_ = nullptr;
-    }
-
-    // ---- Consumer(single thread) ----
-    Node *drain() {
-        return head_.exchange(nullptr, std::memory_order_acquire);
-    }
-
-  private:
-    std::atomic<Node *> head_{nullptr};
-    Node *pending_{nullptr};
-    Node *pending_tail_{nullptr};
-};
-
-// reverse
-template <typename T>
-typename SpscQueue<T>::Node *to_fifo(typename SpscQueue<T>::Node *list) {
-    typename SpscQueue<T>::Node *fifo = nullptr;
-    while (list) {
-        auto *n = list;
-        list = list->next;
-        n->next = fifo;
-        fifo = n;
-    }
-    return fifo;
-}
 
 inline void throw_system_error(const std::string &operation) {
     throw std::system_error(errno, std::system_category(), operation);
@@ -302,34 +260,44 @@ inline void FileManager::roll_file(std::chrono::system_clock::time_point now) {
     file_ = std::make_unique<FileAppender>(path);
 }
 
-class AsyncLogger;
-
 struct ProducerCtx {
-    LogBlock *take_free() {
-        using Node = SpscQueue<LogBlock *>::Node;
-        Node *stash = free_stash;
-        if (!stash) {
-            stash = free.drain();
+    using Blocks = std::list<LogBlock>;
+
+    // Called with mutex held. Reserve any extra blocks before copying the
+    // message so an allocation failure cannot leave a partial record pending.
+    bool append(std::string_view message) {
+        const size_t space = pending.empty() ? 0 : pending.back().remaining();
+        if (space != 0 && message.size() <= space) {
+            pending.back().append_from(message);
+            return pending.back().remaining() == 0;
         }
-        if (!stash) {
-            return nullptr;
+
+        const bool filled_block = space != 0 || message.size() >= LogBlock::kCap;
+        Blocks extra;
+        size_t needed = message.size() - space;
+        while (needed != 0) {
+            if (recycled.empty()) {
+                extra.emplace_back();
+            } else {
+                extra.splice(extra.end(), recycled, recycled.begin());
+                extra.back().len = 0;
+            }
+            needed -= std::min(needed, LogBlock::kCap);
         }
-        LogBlock *blk = stash->value;
-        free_stash = stash->next;
-        delete stash;
-        blk->clear();
-        return blk;
+
+        if (space != 0) {
+            pending.back().append_from(message);
+        }
+        for (auto &block : extra) {
+            block.append_from(message);
+        }
+        pending.splice(pending.end(), extra);
+        return filled_block;
     }
 
-    std::uint64_t owner_id{0};
-
-    std::mutex cur_mtx;
-    LogBlock *cur{new LogBlock()};
-
-    SpscQueue<LogBlock *> full{};
-    SpscQueue<LogBlock *> free{};
-
-    SpscQueue<LogBlock *>::Node *free_stash{nullptr};
+    std::mutex mutex;
+    Blocks pending;
+    Blocks recycled;
 };
 
 class AsyncLogger {
@@ -353,17 +321,23 @@ class AsyncLogger {
     AsyncLogger(AsyncLogger &&) = delete;
 
     ~AsyncLogger() {
-        if (!done_.load(std::memory_order_acquire)) {
-            do_done();
-        }
+        wait_for_done();
     }
 
     void append_message(std::string_view msg);
 
     void wait_for_done() {
-        if (!done_.load(std::memory_order_acquire)) {
-            do_done();
+        std::lock_guard join_lock(join_mtx_);
+        if (!thread_.joinable()) {
+            return;
         }
+        {
+            std::lock_guard lock(cv_mtx_);
+            accepting_.store(false, std::memory_order_release);
+            done_ = true;
+        }
+        cv_.notify_one();
+        thread_.join();
     }
 
   private:
@@ -375,20 +349,7 @@ class AsyncLogger {
              std::chrono::seconds flush_interval,
              size_t check_per_count);
 
-    void do_done() {
-        {
-            std::lock_guard lock(cv_mtx_);
-            done_.store(true, std::memory_order_release);
-        }
-        cv_.notify_one();
-        if (thread_.joinable()) {
-            thread_.join();
-        }
-    }
-
-    void stop_accepting() noexcept {
-        accepting_.store(false, std::memory_order_release);
-    }
+    void drain(FileManager &out_file, bool trim_recycled);
 
     inline static std::uint64_t next_instance_id() noexcept {
         static std::atomic<std::uint64_t> seq{0};
@@ -397,69 +358,104 @@ class AsyncLogger {
 
     const std::uint64_t id_{next_instance_id()};
 
-    std::atomic<bool> done_{false};
     std::atomic<bool> accepting_{true};
     std::mutex cv_mtx_;
     std::condition_variable cv_;
+    bool has_work_{false};
+    bool done_{false};
 
     std::mutex reg_mtx_;
-    std::vector<ProducerCtx *> producers_;
+    std::vector<std::unique_ptr<ProducerCtx>> producers_;
 
+    std::mutex join_mtx_;
     std::jthread thread_;
 };
 
 inline ProducerCtx *AsyncLogger::register_producer() {
-    auto *ctx = new ProducerCtx();
-    ctx->owner_id = id_;
-    {
-        std::lock_guard lock(reg_mtx_);
-        producers_.push_back(ctx);
+    std::lock_guard lock(reg_mtx_);
+    if (!accepting_.load(std::memory_order_acquire)) {
+        return nullptr;
     }
-    return ctx;
+    return producers_.emplace_back(std::make_unique<ProducerCtx>()).get();
 }
 
 inline void AsyncLogger::append_message(std::string_view msg) {
-    if (!accepting_.load(std::memory_order_acquire)) {
+    if (msg.empty() || !accepting_.load(std::memory_order_acquire)) {
         return;
     }
 
-    thread_local ProducerCtx *ctx = nullptr;
-    if (ctx == nullptr || ctx->owner_id != id_) {
-        ctx = register_producer();
-    }
-
-    bool wake = false;
-    {
-        std::lock_guard<std::mutex> lock(ctx->cur_mtx);
-
-        if (ctx->cur->append(msg)) {
+    struct CachedProducer {
+        std::uint64_t owner_id;
+        ProducerCtx *ctx;
+    };
+    thread_local CachedProducer producer{0, nullptr};
+    if (producer.owner_id != id_ || producer.ctx == nullptr) {
+        producer = {id_, register_producer()};
+        if (producer.ctx == nullptr) {
             return;
         }
+    }
 
-        std::string_view rest = msg;
-        while (!rest.empty()) {
-            const size_t space = LogBlock::kCap - ctx->cur->len;
-            if (space == 0) {
-                ctx->full.push(ctx->cur);
-                wake = true;
+    bool filled_block;
+    {
+        std::lock_guard lock(producer.ctx->mutex);
+        // The final drain takes the same lock. Any submission accepted here
+        // must finish copying before the writer can take its last batch.
+        if (!accepting_.load(std::memory_order_acquire)) {
+            return;
+        }
+        filled_block = producer.ctx->append(msg);
+    }
 
-                LogBlock *fresh = ctx->take_free();
-                if (!fresh) {
-                    fresh = new LogBlock();
-                }
-                ctx->cur = fresh;
-                continue;
-            }
+    if (filled_block) {
+        {
+            std::lock_guard lock(cv_mtx_);
+            has_work_ = true;
+        }
+        cv_.notify_one();
+    }
+}
 
-            const std::string_view chunk = rest.substr(0, space);
-            ctx->cur->append(chunk);
-            rest.remove_prefix(chunk.size());
+inline void AsyncLogger::drain(FileManager &out_file, bool trim_recycled) {
+    constexpr size_t idle_recycle_limit = 2;
+    std::vector<ProducerCtx *> snapshot;
+    {
+        std::lock_guard lock(reg_mtx_);
+        snapshot.reserve(producers_.size());
+        for (const auto &ctx : producers_) {
+            snapshot.push_back(ctx.get());
         }
     }
 
-    if (wake) {
-        ctx->full.flush();
-        cv_.notify_one();
+    bool wrote_blocks = false;
+    for (auto *ctx : snapshot) {
+        ProducerCtx::Blocks blocks;
+        {
+            std::lock_guard lock(ctx->mutex);
+            if (ctx->pending.empty() &&
+                (!trim_recycled || ctx->recycled.size() <= idle_recycle_limit)) {
+                continue;
+            }
+            blocks.splice(blocks.end(), ctx->pending);
+        }
+
+        for (const auto &block : blocks) {
+            out_file.append(block.data, block.len);
+        }
+        wrote_blocks |= !blocks.empty();
+
+        std::lock_guard lock(ctx->mutex);
+        ctx->recycled.splice(ctx->recycled.end(), blocks);
+        if (trim_recycled && ctx->recycled.size() > idle_recycle_limit) {
+            // Release the excess after dropping the producer's lock.
+            blocks.swap(ctx->recycled);
+            for (size_t i = 0; i < idle_recycle_limit; ++i) {
+                ctx->recycled.splice(ctx->recycled.end(), blocks, blocks.begin());
+            }
+        }
+    }
+    if (wrote_blocks) {
+        out_file.flush();
     }
 }
 
@@ -468,105 +464,24 @@ inline void AsyncLogger::run(const std::string &dir,
                              size_t roll_size,
                              std::chrono::seconds flush_interval,
                              size_t check_per_count) {
-    std::unique_ptr<FileManager> out_file;
     try {
-        out_file = std::make_unique<FileManager>(
-            dir, prefix, roll_size, flush_interval, check_per_count);
+        FileManager out_file(dir, prefix, roll_size, flush_interval,
+                             check_per_count);
+        bool done;
+        do {
+            bool idle;
+            {
+                std::unique_lock lock(cv_mtx_);
+                idle = !cv_.wait_for(lock, flush_interval,
+                                     [this] { return has_work_ || done_; });
+                has_work_ = false;
+                done = done_;
+            }
+            drain(out_file, idle);
+        } while (!done);
     } catch (const std::exception &e) {
-        std::cerr << std::format("file logging disabled: {}", e.what())
-                  << std::endl;
-    }
-
-    if (!out_file) {
-        stop_accepting();
-        return;
-    }
-
-    bool file_ok = true;
-
-    while (true) {
-        {
-            std::unique_lock<std::mutex> lock(cv_mtx_);
-            cv_.wait_for(lock, flush_interval, [this] {
-                return done_.load(std::memory_order_acquire);
-            });
-        }
-
-        if (done_.load(std::memory_order_acquire)) {
-            break;
-        }
-
-        try {
-            std::vector<ProducerCtx *> snapshot;
-            {
-                std::lock_guard lock(reg_mtx_);
-                snapshot = producers_;
-            }
-
-            bool any = false;
-            for (auto *ctx : snapshot) {
-                for (auto *n = to_fifo<LogBlock *>(ctx->full.drain()); n;) {
-                    auto *node = n;
-                    n = n->next;
-                    out_file->append(node->value->data, node->value->len);
-                    ctx->free.push(node->value);
-                    delete node;
-                    any = true;
-                }
-                ctx->free.flush();
-
-                LogBlock *taken = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(ctx->cur_mtx);
-                    if (!ctx->cur->empty()) {
-                        taken = ctx->cur;
-                        ctx->cur = new LogBlock();
-                    }
-                }
-                if (taken) {
-                    out_file->append(taken->data, taken->len);
-                    ctx->free.push(taken);
-                    ctx->free.flush();
-                    any = true;
-                }
-            }
-
-            if (any) {
-                out_file->flush();
-            }
-        } catch (const std::exception &e) {
-            std::cerr << std::format("file logging disabled: {}", e.what())
-                      << std::endl;
-            file_ok = false;
-            break;
-        }
-    }
-
-    stop_accepting();
-
-    if (file_ok) {
-        try {
-            std::vector<ProducerCtx *> snapshot;
-            {
-                std::lock_guard lock(reg_mtx_);
-                snapshot = producers_;
-            }
-            for (auto *ctx : snapshot) {
-                for (auto *n = to_fifo<LogBlock *>(ctx->full.drain()); n;) {
-                    auto *node = n;
-                    n = n->next;
-                    out_file->append(node->value->data, node->value->len);
-                    delete node;
-                }
-
-                std::lock_guard<std::mutex> lock(ctx->cur_mtx);
-                if (!ctx->cur->empty()) {
-                    out_file->append(ctx->cur->data, ctx->cur->len);
-                }
-            }
-            out_file->flush();
-        } catch (...) {
-        }
+        accepting_.store(false, std::memory_order_release);
+        std::fprintf(stderr, "file logging disabled: %s\n", e.what());
     }
 }
 
@@ -579,19 +494,6 @@ __declspec(dllimport) int __stdcall SetConsoleMode(void *h_console_handle,
                                                    unsigned long dw_mode);
 }
 #endif
-
-#if defined(ERROR)
-#undef ERROR
-#endif
-
-#define _FOREACH_LOG_LEVEL(f)                                                  \
-    f(TRACE) f(DEBUG) f(INFO) f(WARN) f(ERROR) f(FATAL)
-
-enum class LogLevel : std::uint8_t {
-#define _FUNCTION(name) name,
-    _FOREACH_LOG_LEVEL(_FUNCTION)
-#undef _FUNCTION
-};
 
 inline constexpr const char
     level_ansi_colors[static_cast<std::uint8_t>(LogLevel::FATAL) + 1][6] = {
@@ -699,13 +601,14 @@ class WithSourceLocation {
     std::source_location loc_;
 };
 
-inline auto g_log_file = []() -> std::unique_ptr<AsyncLogger> {
-    const std::string path = env_utf8("LOG_PATH");
-    if (!path.empty()) {
-        return std::make_unique<AsyncLogger>(path, "");
-    }
-    return nullptr;
-}();
+inline std::atomic<std::shared_ptr<AsyncLogger>> g_log_file{
+    []() -> std::shared_ptr<AsyncLogger> {
+        const std::string path = env_utf8("LOG_PATH");
+        if (!path.empty()) {
+            return std::make_shared<AsyncLogger>(path, "");
+        }
+        return nullptr;
+    }()};
 
 inline std::atomic<LogLevel> g_log_threshold{[]() -> LogLevel {
     const std::string lv = env_utf8("LOG_LEVEL");
@@ -734,7 +637,8 @@ output_log(LogLevel lv, std::string_view msg, const std::source_location &loc) {
         return;
     }
 
-    if (g_log_file == nullptr && g_log_callback) {
+    const auto log_file = g_log_file.load(std::memory_order_acquire);
+    if (!log_file && g_log_callback) {
         g_log_callback(lv, msg);
         return;
     }
@@ -754,8 +658,8 @@ output_log(LogLevel lv, std::string_view msg, const std::source_location &loc) {
                                    loc.function_name(),
                                    msg);
 
-    if (g_log_file) {
-        g_log_file->append_message(fmsg + '\n');
+    if (log_file) {
+        log_file->append_message(fmsg + '\n');
     }
 
     if (g_log_callback) {
@@ -790,11 +694,12 @@ inline void set_log_path(const std::string &dir,
                          size_t roll_size,
                          std::chrono::seconds flush_interval,
                          size_t check_per_count) {
-    detail::g_log_file = std::make_unique<detail::AsyncLogger>(
+    auto logger = std::make_shared<detail::AsyncLogger>(
         dir, prefix, roll_size, flush_interval, check_per_count);
+    detail::g_log_file.store(std::move(logger), std::memory_order_release);
 }
 
-inline void set_log_threshold(detail::LogLevel lv) {
+inline void set_log_threshold(vexio::LogLevel lv) {
     detail::g_log_threshold.store(lv, std::memory_order_relaxed);
 }
 
@@ -803,7 +708,7 @@ inline void set_log_threshold(detail::LogLevel lv) {
     constexpr void LOG_##name(                                                 \
         detail::WithSourceLocation<std::format_string<Args...>> fmt,           \
         Args &&...args) {                                                      \
-        return detail::log_fmt(detail::LogLevel::name,                         \
+        return detail::log_fmt(vexio::LogLevel::name,                           \
                                std::move(fmt),                                 \
                                std::forward<Args>(args)...);                   \
     }

@@ -10,7 +10,7 @@ using namespace std::chrono_literals;
 
 TEST_CASE() {
     // set_log_path(LOG_PATH, "vexio", 100 * 1000 * 1000, 3s, 1024);
-    set_log_threshold(detail::LogLevel::TRACE);
+    set_log_threshold(vexio::LogLevel::TRACE);
 
     LOG_TRACE("hello world");
     LOG_DEBUG("hello world");
