@@ -1,17 +1,36 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <stdexcept>
 #include <stop_token>
 
 namespace vexio {
 class Loop;
 
-namespace detail {
-struct TaskContext {
-    using TaskId = std::uint64_t;
+enum class TaskId : std::uint64_t { null = 0 };
 
+namespace detail {
+inline TaskId allocate_task_id() {
+    static constinit std::atomic<TaskId> next{TaskId{1}};
+    auto id = next.load(std::memory_order_relaxed);
+    for (;;) {
+        // Keep the counter at null after the last ID has been issued.
+        if (id == TaskId::null) [[unlikely]] {
+            throw std::overflow_error("task IDs exhausted");
+        }
+        const auto following =
+            static_cast<TaskId>(static_cast<std::uint64_t>(id) + 1);
+        if (next.compare_exchange_weak(
+                id, following, std::memory_order_relaxed)) {
+            return id;
+        }
+    }
+}
+
+struct TaskContext {
     Loop *loop{nullptr};
-    TaskId id{0};
+    TaskId id{TaskId::null};
     std::stop_token token;
 };
 } // namespace detail

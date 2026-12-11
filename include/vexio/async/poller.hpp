@@ -7,20 +7,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <sys/epoll.h>
 #include <system_error>
 #include <unistd.h>
 #include <vector>
 
 namespace vexio::detail {
-enum class WaitId : std::uint64_t {};
+enum class WaitId : std::uint64_t { null = 0 };
+
+inline WaitId allocate_wait_id(WaitId &next) {
+    const auto id = next;
+    if (id == WaitId::null) [[unlikely]] {
+        throw std::overflow_error("wait IDs exhausted");
+    }
+    next = static_cast<WaitId>(static_cast<std::uint64_t>(id) + 1);
+    return id;
+}
 
 struct FdRegistration {
     inline static constexpr std::uint32_t ReadEvent{EPOLLIN};
     inline static constexpr std::uint32_t WriteEvent{EPOLLOUT};
 
     int fd_{-1};
-    WaitId wait_id_{};
+    WaitId wait_id_{WaitId::null};
     std::uint32_t flags_{EPOLLONESHOT};
 };
 

@@ -180,7 +180,8 @@ int main() {
               empty.error() == vexio::make_error_code(vexio::Error::EmptyTask),
           "try_spawn did not report an empty task");
     const auto submitted = vexio::try_spawn(loop, test_await_empty_task());
-    check(submitted && *submitted != 0, "try_spawn did not return a task ID");
+    check(submitted && *submitted != vexio::TaskId::null,
+          "try_spawn did not return a task ID");
     vexio::spawn(loop, test_immediate_winner());
     vexio::spawn(loop, test_winner_failure());
     vexio::spawn(loop, test_partial_submission());

@@ -48,7 +48,9 @@ struct FdAwaiter {
     bool await_suspend(std::coroutine_handle<P> handle) {
         const auto &task = handle.promise();
         return task.loop->wait_for_fd(
-            task, FdRegistration{fd_, {}, EventType | EPOLLONESHOT}, result_);
+            task,
+            FdRegistration{fd_, WaitId::null, EventType | EPOLLONESHOT},
+            result_);
     }
 
     Expected<> await_resume() noexcept {

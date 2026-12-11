@@ -141,18 +141,18 @@ class WhenAnyAwaiter {
     }
 
     template <std::size_t I>
-    static Loop::TaskId after_destroy(void *destination) noexcept {
+    static TaskId after_destroy(void *destination) noexcept {
         auto &group = *static_cast<WhenAnyAwaiter *>(destination);
         if (group.winner_ == I) {
             group.stop_source_.request_stop();
         }
-        return --group.remaining_ == 0 ? group.parent_id_ : 0;
+        return --group.remaining_ == 0 ? group.parent_id_ : TaskId::null;
     }
 
     std::tuple<Task<Expected<Ts>>...> tasks_;
     std::stop_source stop_source_;
     std::optional<std::stop_callback<ForwardStop>> upstream_stop_;
-    Loop::TaskId parent_id_{0};
+    TaskId parent_id_{TaskId::null};
     std::size_t remaining_{0};
     std::optional<std::size_t> winner_;
     std::optional<Result> result_;

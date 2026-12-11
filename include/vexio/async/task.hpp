@@ -24,7 +24,7 @@ class Task;
 
 namespace detail {
 template <typename T>
-Expected<Loop::TaskId>
+Expected<TaskId>
 submit_task(Loop &loop,
             Task<T> &&task,
             std::stop_token token,
@@ -158,7 +158,7 @@ class [[nodiscard]] Task : noncopyable {
 
   private:
     friend promise_type;
-    friend Expected<Loop::TaskId>
+    friend Expected<TaskId>
     detail::submit_task<T>(Loop &,
                            Task<T> &&,
                            std::stop_token,
@@ -173,7 +173,7 @@ class [[nodiscard]] Task : noncopyable {
         return detail::CoroutineFrame{handle.address()};
     }
 
-    static Expected<Loop::TaskId>
+    static Expected<TaskId>
     submit(Loop &loop,
            detail::CoroutineFrame frame,
            std::stop_token token,
@@ -266,7 +266,7 @@ class [[nodiscard]] Task : noncopyable {
 };
 
 template <typename T>
-Expected<Loop::TaskId>
+Expected<TaskId>
 detail::submit_task(Loop &loop,
                     Task<T> &&task,
                     std::stop_token token,
@@ -277,7 +277,7 @@ detail::submit_task(Loop &loop,
 // Submit a detached task on the loop's owner thread. Task-body exceptions
 // propagate from Loop::run() or Loop::run_once().
 template <typename T>
-[[nodiscard]] Expected<Loop::TaskId>
+[[nodiscard]] Expected<TaskId>
 try_spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
     using Promise = typename Task<T>::promise_type;
     const auto collect = [](std::coroutine_handle<> frame, void *) {
@@ -294,7 +294,7 @@ try_spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
 }
 
 template <typename T>
-Loop::TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
+TaskId spawn(Loop &loop, Task<T> task, std::stop_token token = {}) {
     const auto submitted = try_spawn(loop, std::move(task), std::move(token));
     if (!submitted) [[unlikely]] {
         throw std::logic_error(submitted.error().message());

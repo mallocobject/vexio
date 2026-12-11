@@ -46,16 +46,13 @@ using CoroutineFrame = std::unique_ptr<void, CoroutineFrameDeleter>;
 struct TaskCompletion {
     void (*collect)(std::coroutine_handle<>, void *);
     void *result{nullptr};
-    TaskContext::TaskId parent{0};
+    TaskId parent{TaskId::null};
     void (*cancel)(void *) noexcept {nullptr};
-    TaskContext::TaskId (*after_destroy)(void *) noexcept {nullptr};
+    TaskId (*after_destroy)(void *) noexcept {nullptr};
 };
 } // namespace detail
 
 class Loop : noncopyable {
-  public:
-    using TaskId = detail::TaskContext::TaskId;
-
   private:
     template <typename T>
     friend class Task;
@@ -100,8 +97,8 @@ class Loop : noncopyable {
         std::stop_source stop_source;
         std::optional<std::stop_callback<ForwardStop>> upstream_stop;
         TaskState state{TaskState::Ready};
-        TaskId next_ready{0};
-        WaitId active_wait{};
+        TaskId next_ready{TaskId::null};
+        WaitId active_wait{WaitId::null};
         bool started{false};
     };
 
@@ -160,7 +157,7 @@ class Loop : noncopyable {
         cancel_pending_waits();
 
         int timeout_ms = -1;
-        if (ready_head_ != 0) {
+        if (ready_head_ != TaskId::null) {
             timeout_ms = 0;
         } else if (!timers_.empty()) {
             const auto delay = std::chrono::ceil<Milliseconds>(
@@ -187,12 +184,12 @@ class Loop : noncopyable {
 
         // Jobs submitted during this batch run after the next I/O poll.
         const TaskId last = ready_tail_;
-        while (ready_head_ != 0) {
+        while (ready_head_ != TaskId::null) {
             const TaskId id = ready_head_;
             auto &task = tasks_.at(id);
-            ready_head_ = std::exchange(task.next_ready, 0);
-            if (ready_head_ == 0) {
-                ready_tail_ = 0;
+            ready_head_ = std::exchange(task.next_ready, TaskId::null);
+            if (ready_head_ == TaskId::null) {
+                ready_tail_ = TaskId::null;
             }
             run_task(id, task);
             if (id == last) {
@@ -211,9 +208,6 @@ class Loop : noncopyable {
         if (this != &current()) [[unlikely]] {
             throw std::logic_error("submit tasks on the event loop's thread");
         }
-        if (next_task_id_ == 0) [[unlikely]] {
-            throw std::overflow_error("task IDs exhausted");
-        }
 
         // Each live task can enqueue at most one cancellation. Entries for
         // retired tasks can remain in the queue until the next poll.
@@ -224,7 +218,7 @@ class Loop : noncopyable {
                 std::max(needed, capacity + capacity / 2));
         }
 
-        const auto id = next_task_id_++;
+        const TaskId id = detail::allocate_task_id();
         auto entry = tasks_.try_emplace(id, std::move(frame), completion).first;
         auto &task = entry->second;
         context = {this, id, task.stop_source.get_token()};
@@ -245,7 +239,7 @@ class Loop : noncopyable {
         }
 
         auto &task = tasks_.at(context.id);
-        const WaitId id = allocate_wait_id();
+        const WaitId id = detail::allocate_wait_id(next_wait_id_);
         registration.wait_id_ = id;
 
         if (result = poller_.add(registration); !result) {
@@ -268,7 +262,7 @@ class Loop : noncopyable {
         }
 
         auto &task = tasks_.at(context.id);
-        const WaitId id = allocate_wait_id();
+        const WaitId id = detail::allocate_wait_id(next_wait_id_);
         const auto now = Clock::now();
         const auto delay =
             std::clamp(duration, Duration::zero(), TimePoint::max() - now);
@@ -279,13 +273,6 @@ class Loop : noncopyable {
         task.active_wait = id;
 
         return true;
-    }
-
-    WaitId allocate_wait_id() {
-        if (next_wait_id_ == 0) [[unlikely]] {
-            throw std::overflow_error("wait IDs exhausted");
-        }
-        return static_cast<WaitId>(next_wait_id_++);
     }
 
     bool request_stop(TaskId id, std::stop_source &source) noexcept {
@@ -301,7 +288,8 @@ class Loop : noncopyable {
     void cancel_pending_waits() {
         for (TaskId id : pending_cancellations_) {
             const auto task = tasks_.find(id);
-            if (task != tasks_.end() && task->second.active_wait != WaitId{}) {
+            if (task != tasks_.end() &&
+                task->second.active_wait != WaitId::null) {
                 complete_wait(task->second.active_wait,
                               Unexpected{make_error_code(Error::Cancelled)});
             }
@@ -325,14 +313,14 @@ class Loop : noncopyable {
 
         auto &task = tasks_.at(record.task);
         assert(task.state == TaskState::Waiting && task.active_wait == id);
-        task.active_wait = {};
+        task.active_wait = WaitId::null;
         *record.result = std::move(result);
         enqueue(record.task, task);
     }
 
     void enqueue(TaskId id, TaskRecord &task) {
         task.state = TaskState::Ready;
-        if (ready_tail_ != 0) {
+        if (ready_tail_ != TaskId::null) {
             tasks_.at(ready_tail_).next_ready = id;
         } else {
             ready_head_ = id;
@@ -341,7 +329,7 @@ class Loop : noncopyable {
     }
 
     void make_ready(TaskId id) {
-        if (id == 0) {
+        if (id == TaskId::null) {
             return;
         }
 
@@ -354,7 +342,7 @@ class Loop : noncopyable {
     void mark_short_circuited(TaskId id) noexcept {
         auto &task = tasks_.at(id);
         assert(task.state == TaskState::Running &&
-               task.active_wait == WaitId{});
+               task.active_wait == WaitId::null);
         task.state = TaskState::ShortCircuited;
     }
 
@@ -403,10 +391,9 @@ class Loop : noncopyable {
     Timers timers_;
     std::unordered_map<TaskId, TaskRecord> tasks_;
     std::unordered_map<WaitId, WaitRecord> waits_;
-    TaskId next_task_id_{1};
-    std::uint64_t next_wait_id_{1};
-    TaskId ready_head_{0};
-    TaskId ready_tail_{0};
+    WaitId next_wait_id_{1};
+    TaskId ready_head_{TaskId::null};
+    TaskId ready_tail_{TaskId::null};
     bool running_{false};
 };
 } // namespace vexio
