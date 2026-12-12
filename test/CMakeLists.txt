@@ -1,6 +1,6 @@
 # add_executable(test main.cpp catch_amalgamated.cpp)
 
-add_executable(test expected_await_test.cpp)
+add_executable(test task_test.cpp)
 
 target_link_libraries(test PRIVATE vexio::vexio)
 
